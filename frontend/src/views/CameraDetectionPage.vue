@@ -58,6 +58,30 @@
             生成报告
           </el-button>
 
+          <el-tooltip content="声音告警">
+            <el-button
+              :icon="soundEnabled ? 'Bell' : 'Mute'"
+              @click="soundEnabled = !soundEnabled"
+              circle
+              size="small"
+            />
+          </el-tooltip>
+
+          <el-divider direction="vertical" />
+
+          <!-- 告警灵敏度选择 -->
+          <span class="control-label">灵敏度：</span>
+          <el-select 
+            v-model="alertSensitivity" 
+            size="small" 
+            style="width: 150px;"
+            @change="onSensitivityChange"
+          >
+            <el-option label="低灵敏度" value="low" />
+            <el-option label="中灵敏度" value="medium" />
+            <el-option label="高灵敏度" value="high" />
+          </el-select>
+
           <el-divider direction="vertical" />
 
           <!-- GPU/CPU 模式选择 -->
@@ -143,6 +167,16 @@
               <span class="alert-value">{{ lastAlertTime || '--' }}</span>
             </div>
           </div>
+
+          <!-- 119 紧急报警按钮（仅 danger 级别显示） -->
+          <el-button
+            v-if="fireLevel === 'danger'"
+            type="danger"
+            @click="emergencyCall119"
+            style="margin-top: 12px; width: 100%;"
+          >
+            <el-icon><Phone /></el-icon> 紧急报警（119）
+          </el-button>
         </el-card>
 
         <!-- 当前帧目标列表 -->
@@ -218,7 +252,9 @@
  *   - 编码 Canvas 复用（不每次创建新 Canvas）
  */
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
+import { Phone } from '@element-plus/icons-vue'
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { useUserStore } from '@/stores/user'
 
 const videoRef = ref(null)
 const canvasRef = ref(null)
@@ -244,6 +280,116 @@ const lastAlertTime = ref('')
 let ws = null
 let mediaStream = null
 let lastFireLevel = 'safe'
+let lastAlertTimestamp = 0
+const ALERT_COOLDOWN_MS = 10000  // 10秒冷却时间
+
+// 用户信息
+const userStore = useUserStore()
+const currentUserId = computed(() => userStore.user?.id)
+
+// 声音告警相关状态
+const alertAudio = ref(null)
+const soundEnabled = ref(true)  // 声音告警开关
+
+// 告警灵敏度（低/中/高，映射到连续帧确认阈值）
+const alertSensitivity = ref('medium')  // 'low' | 'medium' | 'high'
+const sensitivityMap = {
+  low: { fire: 5, smoke: 4 },
+  medium: { fire: 3, smoke: 2 },
+  high: { fire: 1, smoke: 1 },
+}
+const sensitivityLabels = {
+  low: '低灵敏度（减少误报）',
+  medium: '中灵敏度（推荐）',
+  high: '高灵敏度（快速响应）',
+}
+
+// 初始化告警音效（使用 Web Audio API 生成蜂鸣音，无需外部文件）
+function initAlertAudio() {
+  try {
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+    const duration = 0.5  // 持续时间 0.5 秒
+    const sampleRate = audioCtx.sampleRate
+    const numSamples = duration * sampleRate
+    const buffer = audioCtx.createBuffer(1, numSamples, sampleRate)
+    const data = buffer.getChannelData(0)
+    // 生成交替频率的蜂鸣音（800Hz 和 1000Hz 交替，每 0.1 秒切换）
+    for (let i = 0; i < numSamples; i++) {
+      const t = i / sampleRate
+      const cycle = Math.floor(t / 0.1)
+      const freq = cycle % 2 === 0 ? 800 : 1000
+      data[i] = Math.sin(2 * Math.PI * freq * t) * 0.5
+    }
+    // 将 AudioBuffer 转换为 WAV Blob URL
+    const wavBlob = audioBufferToWav(buffer)
+    const url = URL.createObjectURL(wavBlob)
+    alertAudio.value = new Audio(url)
+    alertAudio.value.loop = false
+  } catch (e) {
+    console.warn('告警音效初始化失败:', e)
+  }
+}
+
+// 将 AudioBuffer 转换为 WAV Blob
+function audioBufferToWav(buffer) {
+  const numChannels = buffer.numberOfChannels
+  const sampleRate = buffer.sampleRate
+  const format = 1  // PCM
+  const bitsPerSample = 16
+  const data = buffer.getChannelData(0)
+  const dataLength = data.length * (bitsPerSample / 8)
+  const headerLength = 44
+  const totalLength = headerLength + dataLength
+
+  const arrayBuffer = new ArrayBuffer(totalLength)
+  const view = new DataView(arrayBuffer)
+
+  // WAV 头部
+  writeString(view, 0, 'RIFF')
+  view.setUint32(4, totalLength - 8, true)
+  writeString(view, 8, 'WAVE')
+  writeString(view, 12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, format, true)
+  view.setUint16(22, numChannels, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true)
+  view.setUint16(32, numChannels * (bitsPerSample / 8), true)
+  view.setUint16(34, bitsPerSample, true)
+  writeString(view, 36, 'data')
+  view.setUint32(40, dataLength, true)
+
+  // 写入 PCM 数据
+  let offset = 44
+  for (let i = 0; i < data.length; i++) {
+    const sample = Math.max(-1, Math.min(1, data[i]))
+    view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true)
+    offset += 2
+  }
+
+  return new Blob([arrayBuffer], { type: 'audio/wav' })
+}
+
+function writeString(view, offset, string) {
+  for (let i = 0; i < string.length; i++) {
+    view.setUint8(offset + i, string.charCodeAt(i))
+  }
+}
+
+// 播放告警音效
+function playAlertSound() {
+  if (!soundEnabled.value) return
+  if (alertAudio.value) {
+    alertAudio.value.currentTime = 0
+    alertAudio.value.play().catch(() => {})
+  }
+}
+
+// 断线自动重连机制
+let reconnectTimer = null
+let reconnectAttempts = 0
+let shouldReconnect = false
+const MAX_RECONNECT_DELAY_MS = 10000  // 最大重连延迟 10 秒
 
 const statusText = computed(() => {
   if (isConnecting.value) return '连接中...'
@@ -295,6 +441,9 @@ async function startCamera() {
 
     isRunning.value = true
     ElMessage.success('摄像头已开启')
+
+    // 初始化告警音效
+    initAlertAudio()
   } catch (err) {
     console.error('[摄像头开启失败]', err)
     ElMessage.error(`摄像头开启失败: ${err.message}`)
@@ -312,15 +461,20 @@ function connectWebSocket() {
 
   ws.onopen = () => {
     console.log('[WebSocket] 连接已建立')
+    shouldReconnect = true  // 连接成功后允许自动重连
+    reconnectAttempts = 0   // 重置重连计数
 
     const imageSize = detectMode.value === 'cpu' ? 320 : 640
     ws.send(JSON.stringify({
       type: 'config',
+      user_id: currentUserId.value || 1,
       mode: detectMode.value,
       conf: confThreshold.value,
       iou: 0.45,
       image_size: imageSize,
       scene_id: 1,
+      sensitivity: alertSensitivity.value,
+      required_frames: sensitivityMap[alertSensitivity.value],
     }))
   }
 
@@ -328,11 +482,17 @@ function connectWebSocket() {
     try {
       const data = JSON.parse(event.data)
 
+      // ── 心跳保活：收到服务端 ping 时回复 pong ─────────────────
+      if (data.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong' }))
+        return
+      }
+
       if (data.type === 'result') {
         currentFps.value = data.fps || 0
         frameCount.value = data.frame_count || 0
         inferenceTime.value = data.inference_time || 0
-        objectCount.value = data.object_count || 0
+        objectCount.value = data.object_count || data.total_objects || 0
         currentDetections.value = data.detections || []
 
         if (data.annotated_frame) {
@@ -345,15 +505,23 @@ function connectWebSocket() {
         lastAlertTime.value = new Date().toLocaleTimeString()
 
         const detectedLevel = data.fire_level || ''
-        if (detectedLevel !== lastFireLevel && ['notice', 'warning', 'danger'].includes(detectedLevel)) {
+        const now = Date.now()
+        const levelMap = { notice: '注意', warning: '警告', danger: '危险' }
+
+        // 仅当等级变化且超过冷却时间时才触发通知
+        if (detectedLevel !== lastFireLevel && 
+            ['notice', 'warning', 'danger'].includes(detectedLevel) &&
+            (now - lastAlertTimestamp > ALERT_COOLDOWN_MS || lastFireLevel === '')) {
           lastFireLevel = detectedLevel
-          const levelMap = { notice: '注意', warning: '警告', danger: '危险' }
+          lastAlertTimestamp = now
           ElNotification({
             title: '火情预警',
-            message: `检测到 ${data.object_count || 0} 个目标，火情等级：${levelMap[detectedLevel] || detectedLevel}`,
+            message: `检测到 ${data.object_count || data.total_objects || 0} 个目标，火情等级：${levelMap[detectedLevel] || detectedLevel}`,
             type: 'warning',
             duration: 5000,
           })
+          // 播放声音告警
+          playAlertSound()
         }
       } else if (data.type === 'config_ok') {
         console.log('[WebSocket] 配置确认:', data.message)
@@ -370,6 +538,15 @@ function connectWebSocket() {
   ws.onclose = () => {
     console.log('[WebSocket] 连接已关闭')
     isConnecting.value = false
+    // 自动重连：指数退避策略，最大延迟 10 秒
+    if (shouldReconnect && isRunning.value) {
+      const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY_MS)
+      reconnectAttempts++
+      console.log(`[WebSocket] ${delay}ms 后第 ${reconnectAttempts} 次重连`)
+      reconnectTimer = setTimeout(() => {
+        connectCamera()
+      }, delay)
+    }
   }
 
   ws.onerror = (err) => {
@@ -424,6 +601,12 @@ function renderAnnotatedFrame(annotatedBase64) {
 }
 
 function stopCamera() {
+  // 停止自动重连
+  shouldReconnect = false
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'close' }))
     ws.close()
@@ -454,6 +637,17 @@ function stopCamera() {
   }
 
   ElMessage.info('摄像头已停止')
+}
+
+function onSensitivityChange() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({
+      type: 'config',
+      sensitivity: alertSensitivity.value,
+      required_frames: sensitivityMap[alertSensitivity.value],
+    }))
+    ElMessage.success(`告警灵敏度已切换为：${sensitivityLabels[alertSensitivity.value]}`)
+  }
 }
 
 function generateReport() {
@@ -512,6 +706,46 @@ function generateReport() {
   })
 }
 
+// 119 紧急报警：生成结构化报警信息
+function emergencyCall119() {
+  ElMessageBox.confirm(
+    '确认生成 119 报警信息？系统将生成结构化报警文本供您口述拨打 119 时使用。',
+    '紧急报警确认',
+    {
+      confirmButtonText: '生成报警信息',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger'
+    }
+  ).then(() => {
+    const info = [
+      '【火灾报警信息】',
+      `监控点：摄像头实时监控`,
+      `火情等级：${fireLevel.value === 'danger' ? '危险（DANGER）' : fireLevel.value}`,
+      `检测时间：${new Date().toLocaleString('zh-CN')}`,
+      `火焰目标：${fireCount.value} 个`,
+      `烟雾目标：${smokeCount.value} 个`,
+      '---',
+      '请立即拨打 119 火警电话，并口述以上信息。',
+    ].join('\n')
+
+    ElMessageBox.alert(info, '报警信息', {
+      confirmButtonText: '复制信息并关闭',
+      callback: (action) => {
+        if (action === 'confirm') {
+          navigator.clipboard.writeText(info).then(() => {
+            ElMessage.success('报警信息已复制到剪贴板，请立即拨打 119')
+          }).catch(() => {
+            ElMessage.warning('复制失败，请手动复制上述信息')
+          })
+        }
+      }
+    })
+  }).catch(() => {
+    // 用户取消
+  })
+}
+
 onBeforeUnmount(() => {
   stopCamera()
 })
@@ -520,18 +754,18 @@ onBeforeUnmount(() => {
 <style lang="scss" scoped>
 .detection-page {
   /* 仅替换 Element Plus 的核心蓝色为目标色 */
-  --el-color-primary: #a9a6a2;
-  --el-color-primary-light-3: #bab7b4;
-  --el-color-primary-light-5: #cac8c6;
-  --el-color-primary-light-7: #dcc9b7;
-  --el-color-primary-light-9: #f3f0ed;
-  --el-color-primary-dark-2: #8a8784;
+  --el-color-primary: #4A90D9;
+  --el-color-primary-light-3: #6BADF0;
+  --el-color-primary-light-5: #87CEEB;
+  --el-color-primary-light-7: #B3DFF5;
+  --el-color-primary-light-9: #E8F2FA;
+  --el-color-primary-dark-2: #3A7BC8;
 
   display: flex;
   flex-direction: column;
   height: 100%;
   padding: 20px;
-  background: #f5f5f5; /* 保持原有的背景色 */
+  background: #FFFAF5; /* 保持原有的背景色 */
 }
 
 .page-header {
@@ -583,7 +817,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #999;
+  color: #7F8C8D;
   font-size: 16px;
 }
 
@@ -603,7 +837,7 @@ onBeforeUnmount(() => {
 
 .control-label {
   font-size: 14px;
-  color: #666;
+  color: #5A6C7D;
   white-space: nowrap;
 }
 
@@ -625,19 +859,19 @@ onBeforeUnmount(() => {
 .stat-item {
   text-align: center;
   padding: 12px;
-  background: #f9f9f9;
+  background: #FFF8F0;
   border-radius: 8px;
 }
 
 .stat-value {
   font-size: 24px;
   font-weight: 700;
-  color: #a9a6a2; /* 将原本的蓝色 #409eff 替换为目标色 */
+  color: #4A90D9; /* 将原本的蓝色 #409eff 替换为目标色 */
 }
 
 .stat-label {
   font-size: 12px;
-  color: #999;
+  color: #7F8C8D;
   margin-top: 4px;
 }
 
@@ -649,7 +883,7 @@ onBeforeUnmount(() => {
 
 .empty-state {
   text-align: center;
-  color: #999;
+  color: #7F8C8D;
   padding: 20px;
 }
 
@@ -663,7 +897,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   padding: 8px 0;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid #EDE6DE;
 
   &:last-child {
     border-bottom: none;
@@ -683,7 +917,7 @@ onBeforeUnmount(() => {
 
 .det-bbox {
   font-size: 12px;
-  color: #999;
+  color: #7F8C8D;
   font-family: monospace;
 }
 
@@ -698,7 +932,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
-  background: #f5f5f5;
+  background: #FFF8F0;
   border-radius: 4px;
 }
 
@@ -724,7 +958,7 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 .alert-label {
-  color: #999;
+  color: #7F8C8D;
   font-size: 13px;
   min-width: 80px;
 }

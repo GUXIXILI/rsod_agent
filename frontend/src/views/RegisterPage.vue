@@ -185,7 +185,7 @@ const handleRegister = async () => {
   align-items: center;
   justify-content: center;
   min-height: 100vh;
-  background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+  background: linear-gradient(135deg, #4A90D9, #87CEEB);
   padding: 20px;
 }
 
@@ -208,7 +208,7 @@ const handleRegister = async () => {
     width: 76px;
     height: 76px;
     margin-bottom: 20px;
-    background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+    background: linear-gradient(135deg, #4A90D9, #87CEEB);
     border-radius: 18px;
 
     .logo-text {
@@ -223,13 +223,13 @@ const handleRegister = async () => {
     margin: 0 0 10px;
     font-size: 28px;
     font-weight: 600;
-    color: #333;
+    color: #2C3E50;
   }
 
   .logo-subtitle {
     margin: 0;
     font-size: 18px;
-    color: #666;
+    color: #5A6C7D;
   }
 }
 
@@ -268,7 +268,7 @@ const handleRegister = async () => {
   .submit-btn {
     width: 100%;
     height: 54px;
-    background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+    background: linear-gradient(135deg, #4A90D9, #87CEEB);
     border: none;
     font-size: 18px;
     border-radius: 8px;
@@ -286,11 +286,11 @@ const handleRegister = async () => {
   font-size: 16px;
 
   .link-text {
-    color: #666;
+    color: #5A6C7D;
   }
 
   .link-action {
-    color: #5B9BD5;
+    color: #4A90D9;
     text-decoration: none;
     margin-left: 6px;
 

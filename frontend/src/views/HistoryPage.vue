@@ -573,9 +573,9 @@ onMounted(() => {
   margin: 0 0 12px 0;
   font-size: 15px;
   font-weight: 600;
-  color: #303133;
+  color: #2C3E50;
   padding-bottom: 8px;
-  border-bottom: 1px solid #ebeef5;
+  border-bottom: 1px solid #E8E0D8;
 }
 
 /* 图片加载失败占位 */
@@ -585,8 +585,8 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   height: 200px;
-  background: #f5f7fa;
-  color: #909399;
+  background: #FFF8F0;
+  color: #7F8C8D;
   font-size: 14px;
   gap: 8px;
   border-radius: 8px;
@@ -598,56 +598,57 @@ onMounted(() => {
 
 /* ============================================
    覆盖 Element Plus 蓝色/天蓝色主题
-   使用自定义颜色 #a9a6a2 (主色) 和 #dcc9b7 (辅色)
+   使用自定义颜色 #4A90D9 (主色) 和 #87CEEB (辅色)
    ============================================ */
 
 /* 主按钮 (Primary) */
 :deep(.el-button--primary) {
-  background-color: #a9a6a2 !important;
-  border-color: #a9a6a2 !important;
+  background-color: #4A90D9 !important;
+  border-color: #4A90D9 !important;
+  color: #fff !important;
 }
 :deep(.el-button--primary:hover),
 :deep(.el-button--primary:focus) {
-  background-color: #dcc9b7 !important;
-  border-color: #dcc9b7 !important;
+  background-color: #3A7BC8 !important;
+  border-color: #3A7BC8 !important;
 }
 :deep(.el-button--primary.is-link) {
-  color: #a9a6a2 !important;
+  color: #4A90D9 !important;
   background: transparent !important;
   border: none !important;
 }
 :deep(.el-button--primary.is-link:hover),
 :deep(.el-button--primary.is-link:focus) {
-  color: #dcc9b7 !important;
+  color: #3A7BC8 !important;
 }
 
 /* Info 标签 (原本为蓝色) */
 :deep(.el-tag--info) {
-  background-color: #dcc9b7 !important;
-  border-color: #dcc9b7 !important;
-  color: #303133 !important;
+  background-color: #E8F2FA !important;
+  border-color: #E8F2FA !important;
+  color: #4A90D9 !important;
 }
 /* 深色 effect 的 info 标签 */
 :deep(.el-tag--info.el-tag--dark) {
-  background-color: #a9a6a2 !important;
-  border-color: #a9a6a2 !important;
+  background-color: #4A90D9 !important;
+  border-color: #4A90D9 !important;
   color: #fff !important;
 }
 
 /* 分页器激活页码与悬停 */
 :deep(.el-pagination .el-pager .number.active) {
-  background-color: #a9a6a2 !important;
+  background-color: #4A90D9 !important;
   color: #fff !important;
 }
 :deep(.el-pagination .el-pager .number:hover) {
-  color: #a9a6a2 !important;
+  color: #4A90D9 !important;
 }
 
 /* 输入框焦点边框 (包括 select, date-picker) */
 :deep(.el-input__wrapper.is-focus),
 :deep(.el-select .el-input__wrapper.is-focus),
 :deep(.el-date-editor .el-input__wrapper.is-focus) {
-  box-shadow: 0 0 0 1px #a9a6a2 inset !important;
+  box-shadow: 0 0 0 1px #4A90D9 inset !important;
 }
 
 /* 表格中可能出现的蓝色链接或激活色 (如排序箭头) 未覆盖，但非强制 */

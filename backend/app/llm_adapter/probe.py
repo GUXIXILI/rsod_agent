@@ -256,6 +256,7 @@ def find_working_embedding_config(
             return _build_failure_result(tested_model=model, success=True, error=msg)
 
     # 第二步：获取远端模型列表继续探测
+    # AQUA 平台（api.ltzy.top）对话模型支持 embedding，遍历远程模型寻找可用者
     remote_models, list_error, list_auth_failed = _fetch_models(base_url, api_key, timeout)
     if list_auth_failed:
         return _build_failure_result(
@@ -264,6 +265,7 @@ def find_working_embedding_config(
             error=f"API key 无效（{list_error}）",
         )
 
+    # 去重，避免重复测试 preferred_models 中已经出现过的模型
     tested = set(preferred)
     candidates = [m for m in remote_models if m not in tested]
 

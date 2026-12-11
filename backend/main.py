@@ -13,6 +13,7 @@ from app.api.knowledge import router as knowledge_router
 from app.api.video_async import router as video_async_router
 from app.api.camera import router as camera_router
 from app.api.files import router as files_router
+from app.api.alert import router as alert_router
 from app.api.admin import router as admin_router
 from app.core.logger import setup_logging, get_logger
 from app.core.exceptions import register_exception_handlers
@@ -30,6 +31,85 @@ setup_logging()
 
 logger = get_logger(__name__)
 
+
+
+def init_roles():
+    """
+    初始化系统角色种子数据
+    确保 roles 表中存在 admin 和 member 两条记录
+    失败时打印警告但不影响应用启动
+    """
+    try:
+        from app.database.session import SessionLocal
+        from app.entity.db_models import Role
+
+        db = SessionLocal()
+        try:
+            # 检查并创建 admin 角色
+            admin_role = db.query(Role).filter(Role.name == "admin").first()
+            if not admin_role:
+                admin_role = Role(
+                    name="admin",
+                    display_name="管理员",
+                    description="系统管理员，可管理用户和监控系统运行",
+                    is_system=True,
+                )
+                db.add(admin_role)
+                print("已创建系统角色: admin（管理员）")
+
+            # 检查并创建 member 角色
+            member_role = db.query(Role).filter(Role.name == "member").first()
+            if not member_role:
+                member_role = Role(
+                    name="member",
+                    display_name="会员",
+                    description="付费会员，可训练自定义模型和查看个人数据",
+                    is_system=True,
+                )
+                db.add(member_role)
+                print("已创建系统角色: member（会员）")
+
+            # 检查并创建 user 角色（普通用户）
+            user_role = db.query(Role).filter(Role.name == "user").first()
+            if not user_role:
+                user_role = Role(
+                    name="user",
+                    display_name="普通用户",
+                    description="平台注册用户，可使用智能对话和摄像头检测",
+                    is_system=True,
+                )
+                db.add(user_role)
+                print("已创建系统角色: user（普通用户）")
+
+            db.commit()
+
+            # 给所有已有用户（除 admin 外）补上 user 角色
+            from app.entity.db_models import User, UserRole
+            user_role = db.query(Role).filter(Role.name == "user").first()
+            if user_role:
+                users_without_roles = (
+                    db.query(User)
+                    .filter(User.username != "admin")
+                    .filter(
+                        ~User.id.in_(
+                            db.query(UserRole.user_id).filter(
+                                UserRole.role_id == user_role.id
+                            )
+                        )
+                    )
+                    .all()
+                )
+                for u in users_without_roles:
+                    db.add(UserRole(user_id=u.id, role_id=user_role.id))
+                if users_without_roles:
+                    db.commit()
+                    print(
+                        f"已为 {len(users_without_roles)} 个已有用户补上 user（普通用户）角色"
+                    )
+        finally:
+            db.close()
+    except Exception as e:
+        print(f"角色初始化失败（已跳过，不影响启动）: {e}")
 
 
 def init_minio():
@@ -174,6 +254,7 @@ async def lifespan(_app: FastAPI):
     if not testing:
         print("正在初始化服务...")
         init_llm_config()
+        init_roles()
         init_minio()
         init_knowledge_index()
         # 启动定时任务调度器
@@ -234,6 +315,8 @@ app.include_router(health_router)
 app.include_router(scenes_router)
 from app.api.training import router as training_router
 app.include_router(training_router)
+from app.api.dataset import router as dataset_router
+app.include_router(dataset_router)
 from app.api.detection import router as detection_router
 app.include_router(detection_router)
 from app.api.history import router as history_router
@@ -251,6 +334,7 @@ app.include_router(video_async_router)
 app.include_router(camera_router)
 app.include_router(files_router)
 app.include_router(admin_router)
+app.include_router(alert_router)
 
 
 # ── 托管前端静态文件（SPA 模式）────────────────────────

@@ -161,12 +161,14 @@ const annotatedImageSrc = computed(() => {
   return null;
 });
 
-/** 批量模式：标注图列表 */
+/** 批量模式：标注图列表（优先使用 base64，回退到 URL） */
 const batchImages = computed(() => {
   if (!isBatch.value) return [];
   return props.result.annotated_images.map((img) => ({
     name: img.image_path || "image",
-    src: `data:image/jpeg;base64,${img.annotated_image_base64}`,
+    src: img.annotated_image_base64
+      ? `data:image/jpeg;base64,${img.annotated_image_base64}`
+      : (img.annotated_image_url || ""),
   }));
 });
 
@@ -207,7 +209,7 @@ const classCountsArray = computed(() => {
 <style lang="scss" scoped>
 .detection-result-card {
   margin-top: 12px;
-  border: 1px solid #e0e0e0;
+  border: 1px solid #E8E0D8;
   border-radius: 8px;
   overflow: hidden;
 }
@@ -217,10 +219,11 @@ const classCountsArray = computed(() => {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: #f5f7fa;
-  border-bottom: 1px solid #e0e0e0;
+  background: linear-gradient(135deg, #4A90D9, #87CEEB);
+  border-bottom: 1px solid #E8E0D8;
   font-weight: 600;
   font-size: 14px;
+  color: #fff;
 }
 
 .card-body {
@@ -256,10 +259,10 @@ const classCountsArray = computed(() => {
   justify-content: center;
   gap: 8px;
   min-height: 160px;
-  background: #fafafa;
-  border: 1px dashed #dcdfe6;
+  background: #FFF8F0;
+  border: 1px dashed #E8E0D8;
   border-radius: 4px;
-  color: #909399;
+  color: #7F8C8D;
   font-size: 13px;
 }
 
@@ -281,7 +284,7 @@ const classCountsArray = computed(() => {
       height: 100px;
       object-fit: cover;
       border-radius: 4px;
-      border: 1px solid #e0e0e0;
+      border: 1px solid #E8E0D8;
       transition: opacity 0.2s;
 
       &:hover {
@@ -292,7 +295,7 @@ const classCountsArray = computed(() => {
     .image-name {
       display: block;
       font-size: 11px;
-      color: #909399;
+      color: #7F8C8D;
       margin-top: 4px;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -312,12 +315,12 @@ const classCountsArray = computed(() => {
   }
 
   .stat-label {
-    color: #909399;
+    color: #7F8C8D;
   }
 
   .stat-value {
     font-weight: 600;
-    color: #303133;
+    color: #2C3E50;
   }
 }
 
@@ -344,7 +347,7 @@ const classCountsArray = computed(() => {
 
 .fallback-hint {
   font-size: 12px;
-  color: #909399;
+  color: #7F8C8D;
   margin-bottom: 8px;
 }
 
@@ -355,7 +358,7 @@ const classCountsArray = computed(() => {
 }
 
 .frame-card {
-  border: 1px solid #e0e0e0;
+  border: 1px solid #E8E0D8;
   border-radius: 8px;
   overflow: hidden;
   cursor: pointer;
@@ -377,7 +380,7 @@ const classCountsArray = computed(() => {
   justify-content: space-between;
   padding: 6px 8px;
   font-size: 12px;
-  color: #666;
-  background: #fafafa;
+  color: #5A6C7D;
+  background: #FFF8F0;
 }
 </style>

@@ -233,28 +233,28 @@ defineExpose({ clear: handleSend })
 .drop-zone {
   position: relative;
   background: #fff;
-  border-top: 1px solid #e4e7ed;
+  border-top: 1px solid #E8E0D8;
   box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.04);
   padding: 12px 16px;
   transition: border-color 0.2s;
 
   &.dragging {
-    border-color: #409eff;
+    border-color: #4A90D9;
   }
 }
 
 .drop-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(64, 158, 255, 0.08);
-  border: 2px dashed #409eff;
+  background: rgba(74, 144, 217, 0.08);
+  border: 2px dashed #4A90D9;
   border-radius: 4px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   z-index: 10;
-  color: #409eff;
+  color: #4A90D9;
   pointer-events: none;
 
   p {
@@ -275,8 +275,8 @@ defineExpose({ clear: handleSend })
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
-  background: #f5f7fa;
-  border: 1px solid #e4e7ed;
+  background: #FFF8F0;
+  border: 1px solid #E8E0D8;
   border-radius: 6px;
   font-size: 12px;
   max-width: 200px;
@@ -284,7 +284,7 @@ defineExpose({ clear: handleSend })
   &.is-image {
     padding: 2px;
     background: transparent;
-    border: 1px solid #e4e7ed;
+    border: 1px solid #E8E0D8;
 
     img {
       width: 48px;
@@ -296,7 +296,7 @@ defineExpose({ clear: handleSend })
 }
 
 .file-icon {
-  color: #909399;
+  color: #7F8C8D;
   flex-shrink: 0;
 }
 
@@ -304,7 +304,7 @@ defineExpose({ clear: handleSend })
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #606266;
+  color: #5A6C7D;
 }
 
 .file-remove {
@@ -330,11 +330,11 @@ defineExpose({ clear: handleSend })
   padding: 6px 0;
   max-height: 150px;
   font-family: inherit;
-  color: #303133;
+  color: #2C3E50;
   background: transparent;
 
   &::placeholder {
-    color: #c0c4cc;
+    color: #B0B8C0;
   }
 
   &:disabled {

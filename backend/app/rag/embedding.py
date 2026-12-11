@@ -148,7 +148,9 @@ class EmbeddingService:
         import requests
 
         api_key = getattr(settings, "EMBEDDING_API_KEY", "")
-        url = "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
+        base_url = getattr(settings, "EMBEDDING_BASE_URL", "")
+        # 使用 OpenAI 兼容端点，与 EMBEDDING_BASE_URL 配置保持一致
+        url = f"{base_url.rstrip('/')}/embeddings"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -158,12 +160,12 @@ class EmbeddingService:
         for text in texts:
             payload = {
                 "model": self.model,
-                "input": {"texts": [text]},
+                "input": [text],
             }
             resp = requests.post(url, json=payload, headers=headers, timeout=30)
             resp.raise_for_status()
             data = resp.json()
-            embeddings.append(data["output"]["embeddings"][0]["embedding"])
+            embeddings.append(data["data"][0]["embedding"])
 
         return embeddings
 

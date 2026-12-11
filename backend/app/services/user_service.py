@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from app.core.logger import get_logger
 from app.core.security import create_access_token, hash_password, verify_password
-from app.entity.db_models import User, PasswordResetToken
+from app.entity.db_models import User, PasswordResetToken, UserRole, Role
 
 logger = get_logger(__name__)
 
@@ -52,6 +52,17 @@ class UserService:
         db.add(new_user)
         db.commit()
         db.refresh(new_user)
+
+        # 注册时自动分配 user 角色
+        user_role = db.query(Role).filter(Role.name == "user").first()
+        if user_role:
+            user_role_assoc = UserRole(user_id=new_user.id, role_id=user_role.id)
+            db.add(user_role_assoc)
+            db.commit()
+            logger.info(f"新用户 {new_user.username} 已自动分配 user 角色")
+        else:
+            logger.warning("user 角色不存在，无法为新用户自动分配角色")
+
         return new_user
 
     @staticmethod

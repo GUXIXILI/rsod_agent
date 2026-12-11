@@ -25,10 +25,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
+from app.core.deps import get_member_or_admin
 from app.config.settings import settings
 from app.core.logger import get_logger
 from app.database.session import get_db
-from app.entity.db_models import DetectionScene, TrainingTask
+from app.entity.db_models import Dataset, DetectionScene, TrainingTask
 from app.entity.schemas import (
     TrainingMetricResponse,
     TrainingTaskCreate,
@@ -66,15 +67,16 @@ logger = get_logger(__name__)
 @router.post("/start", response_model=TrainingTaskResponse)
 def start_training(
     task_data: TrainingTaskCreate,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
     启动训练任务
 
-    验证场景和数据文件存在后，创建训练任务并启动后台训练线程。
+    验证场景存在、数据集存在后，创建训练任务并启动后台训练线程。
+    Task5 改造：移除旧的 scene.name 拼接 data.yaml 逻辑，改为校验 dataset_id。
     """
-    # 查找场景
+    # 查找场景（保留 scene_id 校验）
     scene = db.query(DetectionScene).filter(
         DetectionScene.id == task_data.scene_id
     ).first()
@@ -84,13 +86,14 @@ def start_training(
             detail=f"场景不存在: scene_id={task_data.scene_id}",
         )
 
-    # 验证 data.yaml 存在
-    # convert_voc.py 生成路径为 datasets/{scene_name}/yolo_dataset/data.yaml
-    data_yaml_path = os.path.join(settings.DATASET_BASE_DIR, scene.name, "yolo_dataset", "data.yaml")
-    if not os.path.isfile(data_yaml_path):
+    # Task5 改造：校验 dataset_id 存在性（替代旧的 scene.name 拼接 data.yaml 逻辑）
+    dataset = db.query(Dataset).filter(
+        Dataset.id == task_data.dataset_id
+    ).first()
+    if dataset is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"数据集配置文件不存在: {data_yaml_path}，请先完成数据集划分",
+            detail=f"数据集不存在: dataset_id={task_data.dataset_id}",
         )
 
     # 检查是否有正在运行中的训练任务（同一场景）
@@ -118,7 +121,7 @@ def start_training(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
         )
 
-    # 构造响应（包含 scene_name）
+    # 构造响应（包含 scene_name、dataset_id、dataset_name、output_dir）
     return {
         "id": task.id,
         "user_id": task.user_id,
@@ -134,6 +137,9 @@ def start_training(
         "batch_size": task.batch_size,
         "device": task.device,
         "dataset_size": task.dataset_size,
+        "dataset_id": task.dataset_id,
+        "dataset_name": dataset.name if dataset else None,
+        "output_dir": task.output_dir,
         "error_message": task.error_message,
         "created_at": task.created_at,
         "started_at": task.started_at,
@@ -143,7 +149,7 @@ def start_training(
 
 @router.get("/tasks", response_model=list[TrainingTaskResponse])
 def get_task_list(
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -153,6 +159,8 @@ def get_task_list(
 
     result = []
     for task in tasks:
+        # Task5 改造：返回数据集名称与输出路径，旧任务（无 dataset_id）回退 None
+        dataset_name = task.dataset.name if task.dataset else None
         result.append({
             "id": task.id,
             "user_id": task.user_id,
@@ -168,6 +176,9 @@ def get_task_list(
             "batch_size": task.batch_size,
             "device": task.device,
             "dataset_size": task.dataset_size,
+            "dataset_id": task.dataset_id,
+            "dataset_name": dataset_name,
+            "output_dir": task.output_dir,
             "error_message": task.error_message,
             "created_at": task.created_at,
             "started_at": task.started_at,
@@ -179,7 +190,7 @@ def get_task_list(
 @router.get("/status/{task_uuid}")
 def get_training_status(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -206,7 +217,7 @@ def get_training_status(
 @router.get("/metrics/{task_uuid}", response_model=list[TrainingMetricResponse])
 def get_training_metrics(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -251,7 +262,7 @@ def get_training_metrics(
 @router.post("/stop/{task_uuid}")
 def stop_training(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -289,7 +300,7 @@ def stop_training(
 @router.delete("/{task_uuid}")
 def delete_training_task(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -324,7 +335,7 @@ def delete_training_task(
 @router.get("/results/{task_uuid}")
 def get_training_results(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -396,7 +407,7 @@ def _verify_training_task(
 def validate_model(
     task_uuid: str,
     payload: ValidateRequest,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -427,7 +438,7 @@ def validate_model(
 def export_model(
     task_uuid: str,
     payload: ExportRequest,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -469,7 +480,7 @@ def export_model(
 @router.get("/download/{task_uuid}")
 def download_model(
     task_uuid: str,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """下载模型权重文件（当前返回 yubai 分支合并后的 best.pt）。"""
@@ -493,7 +504,7 @@ async def predict_with_model(
     task_uuid: str = Form(..., description="训练任务 UUID"),
     conf: float = Form(0.25, ge=0.0, le=1.0),
     iou: float = Form(0.45, ge=0.0, le=1.0),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """
@@ -615,7 +626,7 @@ def _get_owned_model_version(
 def evaluate_model_version(
     model_version_id: int,
     request: ModelEvaluationRequest,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """运行模型评估并将指标写入模型版本记录。"""
@@ -670,7 +681,7 @@ def evaluate_model_version(
 def export_model_artifact(
     model_version_id: int,
     request: ModelExportRequest,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """导出模型为ONNX或TorchScript格式。"""
@@ -705,7 +716,7 @@ def download_model_artifact(
     artifact_format: Literal["pt", "onnx", "torchscript"] = Query(
         default="pt", alias="format"
     ),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_member_or_admin),
     db: Session = Depends(get_db),
 ):
     """下载数据库模型版本对应的受支持制品。"""

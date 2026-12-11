@@ -101,6 +101,82 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- Agent 模式切换 -->
+    <el-row :gutter="20" style="margin-top: 20px;">
+      <el-col :span="24">
+        <el-card class="agent-mode-card" shadow="never">
+          <template #header>
+            <div class="card-header">
+              <span>Agent 模式</span>
+            </div>
+          </template>
+          <div class="agent-mode-container">
+            <div class="agent-mode-info">
+              <p class="agent-mode-label">
+                当前模式：<strong>{{ agentStore.agentMode === 'single' ? '单Agent模式' : '多Agent模式' }}</strong>
+              </p>
+              <p class="agent-mode-desc">
+                <template v-if="agentStore.agentMode === 'single'">
+                  单Agent模式：响应快速，适合日常检测和展示场景
+                </template>
+                <template v-else>
+                  多Agent模式：多智能体协作，功能更丰富但响应较慢
+                </template>
+              </p>
+            </div>
+            <el-switch
+              v-model="agentModeSwitch"
+              :loading="agentModeLoading"
+              active-text="多Agent"
+              inactive-text="单Agent"
+              inline-prompt
+              style="--el-switch-on-color: #4A90D9; --el-switch-off-color: #87CEEB;"
+              @change="handleAgentModeChange"
+            />
+          </div>
+        </el-card>
+      </el-col>
+    </el-row>
+
+    <!-- 应急通知设置 -->
+    <el-row :gutter="20" style="margin-top: 20px;">
+      <el-col :span="24">
+        <el-card class="emergency-card" shadow="never">
+          <template #header>
+            <div class="card-header">
+              <span>应急通知</span>
+            </div>
+          </template>
+          <el-form
+            :model="form"
+            label-width="120px"
+            label-position="right"
+            @submit.prevent
+          >
+            <el-form-item label="应急联系邮箱">
+              <el-input
+                v-model="form.emergency_email"
+                placeholder="输入 danger 级别时接收通知的邮箱，留空则使用注册邮箱"
+                clearable
+              />
+              <div style="color: #909399; font-size: 12px; margin-top: 4px;">
+                当检测到危险（danger）级别火情时，系统将向此邮箱发送紧急通知
+              </div>
+            </el-form-item>
+            <el-form-item>
+              <el-button
+                type="primary"
+                :loading="emergencyLoading"
+                @click="saveEmergencyEmail"
+              >
+                保存
+              </el-button>
+            </el-form-item>
+          </el-form>
+        </el-card>
+      </el-col>
+    </el-row>
   </div>
 </template>
 
@@ -115,12 +191,24 @@
  *   - API：PUT /api/user/password 修改密码
  */
 import request from "@/utils/request";
+import { useAgentStore } from "@/stores/agent";
 import { ElMessage } from "element-plus";
 import { onMounted, reactive, ref } from "vue";
 
 // ── 个人信息 ──
 const profile = ref({});
 const profileLoading = ref(false);
+
+// ── 应急通知表单 ──
+const form = reactive({
+  emergency_email: "",
+});
+const emergencyLoading = ref(false);
+
+// ── Agent 模式 ──
+const agentStore = useAgentStore();
+const agentModeLoading = ref(false);
+const agentModeSwitch = ref(agentStore.agentMode === 'multi');
 
 // ── 修改密码表单 ──
 const passwordFormRef = ref(null);
@@ -200,7 +288,9 @@ async function fetchProfile() {
         id: userData.id || "",
         phone: userData.phone || "",
         avatar: userData.avatar || "",
+        emergency_email: userData.emergency_email || "",
       };
+      form.emergency_email = userData.emergency_email || "";
       console.log('[SettingsPage] profile set:', JSON.stringify(profile.value))
     } else {
       profile.value = {};
@@ -250,9 +340,44 @@ function resetPasswordForm() {
   passwordFormRef.value?.resetFields();
 }
 
+// ── Agent 模式切换 ──
+async function handleAgentModeChange(val) {
+  agentModeLoading.value = true;
+  const mode = val ? 'multi' : 'single';
+  const success = await agentStore.setAgentMode(mode);
+  if (success) {
+    ElMessage.success(`已切换为${mode === 'single' ? '单Agent' : '多Agent'}模式`);
+  } else {
+    // 切换失败，恢复开关状态
+    agentModeSwitch.value = !val;
+    ElMessage.error('模式切换失败，请稍后重试');
+  }
+  agentModeLoading.value = false;
+}
+
+// ── 应急通知保存 ──
+async function saveEmergencyEmail() {
+  emergencyLoading.value = true;
+  try {
+    await request.put("/user/profile", {
+      emergency_email: form.emergency_email,
+    });
+    ElMessage.success("应急联系邮箱保存成功");
+  } catch (e) {
+    ElMessage.error(
+      e.response?.data?.detail || "应急联系邮箱保存失败"
+    );
+  } finally {
+    emergencyLoading.value = false;
+  }
+}
+
 // ── 生命周期 ──
 onMounted(() => {
   fetchProfile();
+  agentStore.fetchAgentMode().then(() => {
+    agentModeSwitch.value = agentStore.agentMode === 'multi';
+  });
 });
 </script>
 
@@ -262,13 +387,13 @@ onMounted(() => {
   
   /* Overrides for Element Plus primary colors (replaces default blue/light blue) */
   /* 覆盖 Element Plus 默认主色调（将蓝色和浅蓝色替换为自定义颜色） */
-  --el-color-primary: #a9a6a2;
-  --el-color-primary-light-3: #b8bcb9;
-  --el-color-primary-light-5: #dcc9b7; 
-  --el-color-primary-light-7: #e9dbce;
-  --el-color-primary-light-8: #efe5da;
-  --el-color-primary-light-9: #f6eee5;
-  --el-color-primary-dark-2: #878581;
+  --el-color-primary: #4A90D9;
+  --el-color-primary-light-3: #6BADF0;
+  --el-color-primary-light-5: #87CEEB; 
+  --el-color-primary-light-7: #B3DFF5;
+  --el-color-primary-light-8: #C9E8F8;
+  --el-color-primary-light-9: #E8F2FA;
+  --el-color-primary-dark-2: #3A7BC8;
 }
 
 .page-header {
@@ -292,5 +417,31 @@ onMounted(() => {
 .profile-card,
 .password-card {
   height: 100%;
+}
+
+.agent-mode-card {
+  height: 100%;
+}
+
+.agent-mode-container {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.agent-mode-info {
+  flex: 1;
+}
+
+.agent-mode-label {
+  font-size: 15px;
+  color: #2C3E50;
+  margin: 0 0 6px 0;
+}
+
+.agent-mode-desc {
+  font-size: 13px;
+  color: #7F8C8D;
+  margin: 0;
 }
 </style>

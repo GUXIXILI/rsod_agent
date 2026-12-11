@@ -22,7 +22,7 @@ export default defineConfig({
     preprocessorOptions: {
       scss: {
         // 全局注入 SCSS 变量文件，所有组件可直接使用变量
-        additionalData: `@use "@/assets/styles/variables.scss" as *;`,
+        additionalData: `@use "@/assets/styles/variables.scss" as *;\n`,
       },
     },
   },

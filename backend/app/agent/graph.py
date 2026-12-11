@@ -25,6 +25,11 @@ def build_agent_graph(llm, detection_agent_node, analysis_agent_node, qa_agent_n
 
     Returns:
         编译后的 LangGraph 图
+
+    路由逻辑：
+        - detection 成功后直接到 END（跳过 summarize，避免 base64 进入 LLM 上下文）
+        - detection 失败或为空时进入 summarize
+        - analysis / qa 始终进入 summarize
     """
     import openai
     from app.agent.supervisor import SupervisorAgent
@@ -56,6 +61,31 @@ def build_agent_graph(llm, detection_agent_node, analysis_agent_node, qa_agent_n
                 "has_knowledge": False,
             }
 
+    def decide_after_detection(state: dict) -> str:
+        """
+        detection 节点后的条件路由：
+        - 如果检测结果有效（有 summary 或检测到对象），直接到 END（跳过 summarize）
+        - 否则进入 summarize 由 LLM 处理
+        注意：空 dict {} 在 Python 中为 truthy，需明确检查内容
+        """
+        detection_result = state.get("detection_result", {})
+        # 检测结果有效 = 有 summary 文字 或 检测到了对象
+        has_valid_result = (
+            detection_result.get("summary")
+            or detection_result.get("total_objects", 0) > 0
+            or detection_result.get("fire_object_count", 0) > 0
+            or detection_result.get("smoke_object_count", 0) > 0
+        )
+        if not detection_result.get("error") and has_valid_result:
+            logger.info("Detection 成功（summary=%s, objects=%s），跳过 summarize 直接结束",
+                        detection_result.get("summary", "")[:50],
+                        detection_result.get("total_objects", 0))
+            return END
+        logger.info("Detection 无有效结果（summary=%s, objects=%s），进入 summarize",
+                    detection_result.get("summary", "")[:50],
+                    detection_result.get("total_objects", 0))
+        return "summarize"
+
     workflow = StateGraph(AgentState)
 
     # 添加节点（使用带降级保护的包装函数）
@@ -79,8 +109,17 @@ def build_agent_graph(llm, detection_agent_node, analysis_agent_node, qa_agent_n
         },
     )
 
-    # 各 Agent 执行后进入汇总
-    workflow.add_edge("detection", "summarize")
+    # detection 节点：成功直接 END，失败进入 summarize
+    workflow.add_conditional_edges(
+        "detection",
+        decide_after_detection,
+        {
+            END: END,
+            "summarize": "summarize",
+        },
+    )
+
+    # analysis 和 qa 节点始终进入 summarize
     workflow.add_edge("analysis", "summarize")
     workflow.add_edge("qa", "summarize")
     workflow.add_edge("summarize", END)

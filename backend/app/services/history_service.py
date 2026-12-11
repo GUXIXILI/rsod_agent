@@ -99,6 +99,9 @@ class HistoryService:
             "annotated_url": task.annotated_url,
             "image_width": task.image_width,
             "image_height": task.image_height,
+            "video_duration": task.video_duration,
+            "total_inference_time": task.total_inference_time,
+            "completed_at": task.completed_at,
             "created_at": task.created_at,
             "results": [
                 {

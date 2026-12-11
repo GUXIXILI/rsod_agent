@@ -235,6 +235,31 @@ class DetectionStatistics(BaseModel):
 # 三、模型管理
 # ══════════════════════════════════════════════════════════════
 
+# --- 数据集（Task1 数据库层改造新增） ---
+class DatasetCreate(BaseModel):
+    """创建数据集"""
+    name: str = Field(..., min_length=1, max_length=100, description="数据集名称")
+    description: Optional[str] = Field(None, description="数据集描述")
+
+
+class DatasetResponse(BaseModel):
+    """数据集响应"""
+    id: int
+    name: str
+    file_path: str
+    data_yaml_path: str
+    class_names: list
+    num_classes: int
+    train_count: int
+    val_count: int
+    test_count: int
+    total_size: int
+    description: Optional[str]
+    created_by: Optional[int]
+    created_at: Optional[str]
+    model_config = {"from_attributes": True}
+
+
 # --- 训练任务 ---
 class TrainingTaskCreate(BaseModel):
     """创建训练任务"""
@@ -247,6 +272,9 @@ class TrainingTaskCreate(BaseModel):
     optimizer: str = Field(default="SGD", description="优化器")
     lr0: float = Field(default=0.01, description="初始学习率")
     augment_config: Optional[dict] = Field(None, description="数据增强配置")
+    # ── Task1 数据库层改造新增：用户显式选择数据集与指定输出目录 ──
+    dataset_id: int = Field(..., description="训练数据集 ID（必填）")
+    output_dir: Optional[str] = Field(None, description="训练输出目录（留空则用默认规则）")
 
     model_config = {"protected_namespaces": ()}
 
@@ -267,6 +295,10 @@ class TrainingTaskResponse(BaseModel):
     batch_size: int
     device: str
     dataset_size: Optional[int] = None
+    # ── Task1 数据库层改造新增：关联数据集与输出目录 ──
+    dataset_id: Optional[int] = None
+    dataset_name: Optional[str] = None
+    output_dir: Optional[str] = None
     error_message: Optional[str] = None
     created_at: datetime
     started_at: Optional[datetime] = None

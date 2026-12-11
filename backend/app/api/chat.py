@@ -189,8 +189,31 @@ def send_message(
         session = chat_service.create_session(db, current_user.id)
         session_id = session.id
 
-    result = chat_service.send_message(db, session_id, current_user.id, request.content)
+    result = chat_service.send_message(db, session_id, current_user.id, request.content, files=request.files)
     return {"code": 200, "message": "success", "data": result}
+
+
+class BatchDeleteRequest(BaseModel):
+    session_ids: list[int] = Field(..., min_length=1, description="要删除的会话 ID 列表")
+
+
+@router.delete("/sessions/batch")
+def batch_delete_sessions(
+    request: BatchDeleteRequest,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """批量删除会话（含消息级联删除）
+
+    注意：此路由必须在 /sessions/{session_id} 之前定义，
+    否则 FastAPI 会将 "batch" 当作 session_id 参数解析导致 422 错误。
+    """
+    result = chat_service.batch_delete_sessions(db, request.session_ids, current_user.id)
+    return {
+        "code": 200,
+        "message": f"已删除 {result['deleted_count']} 个会话",
+        "data": result,
+    }
 
 
 @router.delete("/sessions/{session_id}")

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import request from '@/utils/request'
+import { ElMessage } from 'element-plus'
 
 /**
  * 智能体状态管理 Store
@@ -16,7 +17,9 @@ export const useAgentStore = defineStore('agent', {
     /** 是否正在等待 AI 回复 */
     isLoading: false,
     /** 当前 SSE 连接的中断函数，用于中断请求 */
-    abortController: null
+    abortController: null,
+    /** Agent 模式：single 或 multi，默认 single */
+    agentMode: 'single'
   }),
 
   actions: {
@@ -76,6 +79,29 @@ export const useAgentStore = defineStore('agent', {
         }
       } catch (err) {
         console.error('删除会话失败:', err)
+        ElMessage.error('删除会话失败: ' + (err.response?.data?.detail || err.message || '未知错误'))
+      }
+    },
+
+    /**
+     * 批量删除会话（含消息级联删除）
+     * DELETE /api/chat/sessions/batch — body: { session_ids: [...] }
+     * @param {number[]} sessionIds - 要删除的会话 ID 列表
+     */
+    async batchDeleteSessions(sessionIds) {
+      try {
+        const res = await request.delete('/chat/sessions/batch', {
+          data: { session_ids: sessionIds }
+        })
+        const deletedIds = new Set(sessionIds)
+        this.sessions = this.sessions.filter(s => !deletedIds.has(s.id))
+        if (deletedIds.has(this.currentSessionId)) {
+          this.newChat()
+        }
+        ElMessage.success(res.message || `已删除 ${sessionIds.length} 个会话`)
+      } catch (err) {
+        console.error('批量删除会话失败:', err)
+        ElMessage.error('批量删除失败: ' + (err.response?.data?.detail || err.message || '未知错误'))
       }
     },
 
@@ -223,6 +249,40 @@ export const useAgentStore = defineStore('agent', {
         this.abortController = null
       }
       this.isLoading = false
+    },
+
+    // ══════════════════════════════════════════════════════════════
+    // Agent 模式管理
+    // ══════════════════════════════════════════════════════════════
+
+    /**
+     * 从后端获取当前用户的 Agent 模式配置
+     * GET /api/user/config
+     */
+    async fetchAgentMode() {
+      try {
+        const res = await request.get('/user/config')
+        this.agentMode = res.data?.agent_mode || 'single'
+      } catch (err) {
+        console.error('获取 Agent 模式配置失败:', err)
+        this.agentMode = 'single'
+      }
+    },
+
+    /**
+     * 切换 Agent 模式
+     * PUT /api/user/config
+     * @param {string} mode - 'single' 或 'multi'
+     */
+    async setAgentMode(mode) {
+      try {
+        const res = await request.put('/user/config', { agent_mode: mode })
+        this.agentMode = res.data?.agent_mode || mode
+        return true
+      } catch (err) {
+        console.error('切换 Agent 模式失败:', err)
+        return false
+      }
     }
   }
 })

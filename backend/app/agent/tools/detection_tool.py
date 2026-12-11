@@ -63,6 +63,59 @@ def _validate_thresholds(conf: float, iou: float) -> tuple:
     return conf, iou
 
 
+def _download_file_bytes(file_path: str) -> tuple:
+    """下载文件字节（支持 MinIO URL / HTTP URL / 本地路径）。
+
+    Returns:
+        (bytes, filename): 文件字节和文件名
+    """
+    import os
+    if file_path.startswith(("http://", "https://")):
+        from urllib.parse import urlparse, unquote
+        from app.storage.minio_client import MinIOClient
+        parsed = urlparse(file_path)
+        path_parts = parsed.path.lstrip("/").split("/", 1)
+        if len(path_parts) > 1:
+            # URL 解码对象名，处理中文等非 ASCII 字符（MinIO 存储时使用原始文件名）
+            object_name = unquote(path_parts[1].split("?")[0])
+            try:
+                minio = MinIOClient()
+                stream = minio.get_file_stream(minio.bucket_name, object_name)
+                file_bytes = stream.read()
+                stream.close()
+                filename = os.path.basename(object_name) or "downloaded_file"
+                logger.info("通过 MinIO 客户端下载成功: %s, 大小: %d bytes", object_name, len(file_bytes))
+                return file_bytes, filename
+            except Exception as minio_err:
+                logger.warning("MinIO 客户端下载失败，回退到 HTTP: %s", minio_err)
+                import requests
+                try:
+                    response = requests.get(file_path, timeout=30)
+                    response.raise_for_status()
+                    file_bytes = response.content
+                    filename = os.path.basename(file_path.split("?")[0]) or "downloaded_file"
+                    logger.info("HTTP 下载成功，大小: %d bytes", len(file_bytes))
+                    return file_bytes, filename
+                except requests.RequestException as e:
+                    raise FileNotFoundError(f"无法下载文件 '{file_path}'，请确认 URL 是否可访问。（{str(e)}）")
+        else:
+            import requests
+            try:
+                response = requests.get(file_path, timeout=30)
+                response.raise_for_status()
+                file_bytes = response.content
+                filename = os.path.basename(file_path.split("?")[0]) or "downloaded_file"
+                logger.info("HTTP 下载成功，大小: %d bytes", len(file_bytes))
+                return file_bytes, filename
+            except requests.RequestException as e:
+                raise FileNotFoundError(f"无法下载文件 '{file_path}'，请确认 URL 是否可访问。（{str(e)}）")
+    else:
+        with open(file_path, "rb") as f:
+            file_bytes = f.read()
+        filename = os.path.basename(file_path)
+        return file_bytes, filename
+
+
 @tool
 def detect_single_image(
     image_path: str,
@@ -253,12 +306,14 @@ def detect_batch_images(
         try:
             image_files_list: List[bytes] = []
             filenames_list: List[str] = []
-            import os
 
             for path in image_paths:
-                with open(path, "rb") as f:
-                    image_files_list.append(f.read())
-                filenames_list.append(os.path.basename(path))
+                try:
+                    file_bytes, filename = _download_file_bytes(path)
+                    image_files_list.append(file_bytes)
+                    filenames_list.append(filename)
+                except FileNotFoundError as e:
+                    return json.dumps({"error": str(e)}, ensure_ascii=False)
 
             tasks = detection_service.detect_batch(
                 db=db,
@@ -288,6 +343,18 @@ def detect_batch_images(
             else:
                 result_lines.append("✅ 所有图片均未检测到火焰或烟雾。")
 
+            # 收集每张图片的标注结果
+            annotated_images = []
+            for t in tasks:
+                annotated_images.append({
+                    "image_path": t.original_url or "",
+                    "annotated_image_url": t.annotated_url or "",
+                    "fire_object_count": t.fire_object_count or 0,
+                    "smoke_object_count": t.smoke_object_count or 0,
+                    "total_objects": (t.fire_object_count or 0) + (t.smoke_object_count or 0),
+                    "fire_level": t.fire_level or "",
+                })
+
             return json.dumps({
                 "tool": "detect_batch_images",
                 "status": "success",
@@ -296,8 +363,9 @@ def detect_batch_images(
                     "total": total,
                     "fire_detected": fire_detected,
                     "smoke_detected": smoke_detected,
-                    "warning_count": warning_count
-                }
+                    "warning_count": warning_count,
+                },
+                "annotated_images": annotated_images,
             }, ensure_ascii=False)
         finally:
             db.close()
@@ -327,11 +395,14 @@ def detect_zip_images_file(
         str: ZIP 批量检测结果摘要，包含解压文件数、成功检测数、检出统计等。
     """
     try:
-        with open(zip_path, "rb") as f:
-            zip_bytes = f.read()
-
-        import os
-        filename = os.path.basename(zip_path)
+        try:
+            zip_bytes, filename = _download_file_bytes(zip_path)
+        except FileNotFoundError as e:
+            return json.dumps({
+                "tool": "detect_zip_images_file",
+                "status": "error",
+                "summary": str(e)
+            }, ensure_ascii=False)
 
         from app.database.session import SessionLocal
         db = SessionLocal()
@@ -365,6 +436,18 @@ def detect_zip_images_file(
             else:
                 result_lines.append("✅ ZIP 包中所有图片均未检测到火焰或烟雾。")
 
+            # 收集每张图片的标注结果
+            annotated_images = []
+            for t in tasks:
+                annotated_images.append({
+                    "image_path": t.original_url or "",
+                    "annotated_image_url": t.annotated_url or "",
+                    "fire_object_count": t.fire_object_count or 0,
+                    "smoke_object_count": t.smoke_object_count or 0,
+                    "total_objects": (t.fire_object_count or 0) + (t.smoke_object_count or 0),
+                    "fire_level": t.fire_level or "",
+                })
+
             return json.dumps({
                 "tool": "detect_zip_images_file",
                 "status": "success",
@@ -373,8 +456,9 @@ def detect_zip_images_file(
                     "total": total,
                     "fire_detected": fire_detected,
                     "smoke_detected": smoke_detected,
-                    "warning_count": warning_count
-                }
+                    "warning_count": warning_count,
+                },
+                "annotated_images": annotated_images,
             }, ensure_ascii=False)
         finally:
             db.close()
@@ -397,7 +481,7 @@ def detect_zip_images_file(
 def detect_video_file(
     video_path: str,
     conf: float = 0.25,
-    frame_sample_rate: int = 5,
+    frame_sample_rate: int = 1,
 ) -> str:
     """对视频文件进行逐帧火焰烟雾检测。
 
@@ -406,17 +490,20 @@ def detect_video_file(
     Args:
         video_path: 视频文件的本地路径。
         conf: 置信度阈值（0.0~1.0），默认 0.25。
-        frame_sample_rate: 采样帧率，默认 5（即每 5 帧检测一次）。值越大检测越快，但可能遗漏短暂出现的火焰/烟雾。
+        frame_sample_rate: 采样帧率，默认 1（即逐帧检测）。值越大检测越快，但可能遗漏短暂出现的火焰/烟雾。
 
     Returns:
         str: 视频检测结果摘要，包含视频时长、总帧数、检出火焰/烟雾的帧数、火情等级等。
     """
     try:
-        with open(video_path, "rb") as f:
-            video_bytes = f.read()
-
-        import os
-        filename = os.path.basename(video_path)
+        try:
+            video_bytes, filename = _download_file_bytes(video_path)
+        except FileNotFoundError as e:
+            return json.dumps({
+                "tool": "detect_video_file",
+                "status": "error",
+                "summary": str(e)
+            }, ensure_ascii=False)
 
         from app.database.session import SessionLocal
         db = SessionLocal()
@@ -460,8 +547,10 @@ def detect_video_file(
                     "smoke_count": smoke_count,
                     "fire_level": fire_level,
                     "duration": duration,
-                    "frame_sample_rate": frame_sample_rate
-                }
+                    "frame_sample_rate": frame_sample_rate,
+                },
+                "annotated_video_url": task.annotated_url or "",
+                "original_video_url": video_path,
             }, ensure_ascii=False)
         finally:
             db.close()

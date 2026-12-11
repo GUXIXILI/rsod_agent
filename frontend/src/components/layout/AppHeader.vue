@@ -25,21 +25,33 @@
         <el-icon><VideoCamera /></el-icon>
         <span>摄像头检测</span>
       </el-menu-item>
-      <el-menu-item index="/training">
+      <el-menu-item v-if="userStore.isSuperAdmin || userStore.isAdmin || userStore.isMember" index="/training">
         <el-icon><Cpu /></el-icon>
         <span>模型训练</span>
+      </el-menu-item>
+      <el-menu-item v-if="userStore.isSuperAdmin || userStore.isAdmin || userStore.isMember" index="/datasets">
+        <el-icon><Files /></el-icon>
+        <span>数据集管理</span>
       </el-menu-item>
       <el-menu-item index="/history">
         <el-icon><Clock /></el-icon>
         <span>历史记录</span>
       </el-menu-item>
-      <el-menu-item index="/dashboard">
+      <el-menu-item index="/alerts">
+        <el-icon><Bell /></el-icon>
+        <span>预警中心</span>
+      </el-menu-item>
+      <el-menu-item v-if="userStore.isSuperAdmin || userStore.isAdmin || userStore.isMember" index="/dashboard">
         <el-icon><DataAnalysis /></el-icon>
         <span>数据看板</span>
       </el-menu-item>
       <el-menu-item index="/settings">
         <el-icon><Setting /></el-icon>
         <span>个人设置</span>
+      </el-menu-item>
+      <el-menu-item v-if="userStore.isAdmin" index="/permissions">
+        <el-icon><Lock /></el-icon>
+        <span>权限管理</span>
       </el-menu-item>
     </el-menu>
 
@@ -84,10 +96,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown,
+  Bell,
   ChatDotRound,
   Clock,
   Cpu,
   DataAnalysis,
+  Files,
+  Lock,
   Setting,
   SwitchButton,
   User,
@@ -121,8 +136,8 @@ const handleCommand = async (command) => {
 </script>
 
 <style lang="scss" scoped>
-$color-main-dark: #5B9BD5;
-$color-main-light: #A8D8EA;
+$color-main-dark: #4A90D9;
+$color-main-light: #87CEEB;
 $header-height: 70px;
 
 .app-header {

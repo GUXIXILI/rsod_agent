@@ -22,7 +22,8 @@ import yaml
 from app.config.settings import settings
 from app.core.logger import get_logger
 from app.database.session import SessionLocal
-from app.entity.db_models import DetectionScene, TrainingMetric, TrainingTask
+# 导入 Dataset 模型，用于从数据集表读取 data.yaml 路径（Task4 改造：替代旧的 scene_name 拼接）
+from app.entity.db_models import Dataset, DetectionScene, TrainingMetric, TrainingTask
 from app.entity.schemas import TrainingTaskCreate
 
 logger = get_logger(__name__)
@@ -48,29 +49,64 @@ class TrainingService:
         启动训练任务
 
         1. 生成 task_uuid
-        2. 查找场景获取 scene_name 和 data_yaml_path
-        3. 创建 TrainingTask 数据库记录（status=pending）
-        4. 为每个用户创建独立输出目录
+        2. 查找场景与数据集：从 Dataset 表读取 data_yaml_path（Task4 改造：替代旧 scene_name 拼接）
+        3. 创建 TrainingTask 数据库记录（status=pending，写入 dataset_id/output_dir/dataset_size）
+        4. 创建输出目录：优先使用用户指定 output_dir，否则按默认规则生成
         5. 启动后台守护线程执行 _run_training()
         6. 返回 TrainingTask 对象
         """
         # 生成唯一任务标识
         task_uuid = str(uuid.uuid4())
 
-        # 查找场景
+        # 查找场景（保留 scene_id 校验，scene_name 仅用于日志展示）
         scene = db.query(DetectionScene).filter(
             DetectionScene.id == task_data.scene_id
         ).first()
         if scene is None:
             raise ValueError(f"场景不存在: scene_id={task_data.scene_id}")
-
         scene_name = scene.name
-        # 构造 data.yaml 路径（convert_voc.py 输出到 datasets/{scene_name}/yolo_dataset/data.yaml）
-        data_yaml_path = str(
-            Path(settings.DATASET_BASE_DIR) / scene_name / "yolo_dataset" / "data.yaml"
+
+        # Task4 改造：从 Dataset 表读取数据集路径，替代旧的 scene_name 拼接逻辑
+        dataset = db.query(Dataset).filter(
+            Dataset.id == task_data.dataset_id
+        ).first()
+        if dataset is None:
+            # 数据集不存在时抛 ValueError，由 API 层捕获转换为 400
+            raise ValueError(
+                f"数据集不存在: dataset_id={task_data.dataset_id}"
+            )
+        data_yaml_path = dataset.data_yaml_path
+
+        # 计算数据集总样本数（train+val+test），写入 dataset_size 字段
+        dataset_size = (
+            (dataset.train_count or 0)
+            + (dataset.val_count or 0)
+            + (dataset.test_count or 0)
         )
 
-        # 创建训练任务数据库记录
+        # Task4 改造：优先使用用户指定的输出目录，否则用默认规则生成
+        if task_data.output_dir:
+            output_dir = task_data.output_dir
+            # 校验用户指定路径的合法性与可写权限
+            try:
+                output_path = Path(output_dir)
+                output_path.mkdir(parents=True, exist_ok=True)
+                # 测试写权限：临时创建并删除测试文件
+                test_file = output_path / ".write_test"
+                test_file.touch()
+                test_file.unlink()
+            except (OSError, PermissionError) as e:
+                raise ValueError(
+                    f"输出路径不可写或非法: {output_dir}, 错误: {e}"
+                )
+        else:
+            # 默认规则：{TRAIN_OUTPUT_DIR}/{user_id}/{task_uuid}
+            output_dir = str(
+                Path(settings.TRAIN_OUTPUT_DIR) / user_id / task_uuid
+            )
+            os.makedirs(output_dir, exist_ok=True)
+
+        # 创建训练任务数据库记录（新增 dataset_id/output_dir/dataset_size 字段）
         training_task = TrainingTask(
             user_id=int(user_id),
             scene_id=task_data.scene_id,
@@ -85,6 +121,10 @@ class TrainingService:
             lr0=task_data.lr0,
             augment_config=task_data.augment_config,
             data_yaml=data_yaml_path,
+            # Task4 改造：写入新字段，便于后续查询与旧任务兼容（dataset_id 可空旧任务回退 None）
+            dataset_id=task_data.dataset_id,
+            output_dir=task_data.output_dir,  # 可能为 None，留空表示用默认规则
+            dataset_size=dataset_size,  # 总样本数（train+val+test）
             current_epoch=0,
             progress=0,
         )
@@ -92,20 +132,15 @@ class TrainingService:
         db.commit()
         db.refresh(training_task)
 
-        # 创建用户独立输出目录
-        output_dir = str(
-            Path(settings.TRAIN_OUTPUT_DIR) / user_id / task_uuid
-        )
-        os.makedirs(output_dir, exist_ok=True)
-
         logger.info(
-            "训练任务已创建: task_uuid=%s, scene=%s, output_dir=%s",
+            "训练任务已创建: task_uuid=%s, scene=%s, dataset_id=%d, output_dir=%s",
             task_uuid,
             scene_name,
+            task_data.dataset_id,
             output_dir,
         )
 
-        # 构建训练配置
+        # 构建训练配置（保留 output_dir 和 data_yaml_path 供 _run_training 使用）
         config = {
             "epochs": task_data.epochs,
             "batch_size": task_data.batch_size,
@@ -185,6 +220,10 @@ class TrainingService:
             "user_id": task.user_id,
             "scene_id": task.scene_id,
             "scene_name": task.scene.name if task.scene else None,
+            # Task4 改造：返回数据集与输出目录信息，便于前端展示；旧任务（无 dataset_id）回退 None 仍可正常工作
+            "dataset_id": task.dataset_id,
+            "dataset_name": task.dataset.name if task.dataset else None,
+            "output_dir": task.output_dir,
             "task_uuid": task.task_uuid,
             "status": task.status,
             "model_name": task.model_name,

@@ -32,8 +32,8 @@ body {
     sans-serif;
   font-size: 14px;
   line-height: 1.6;
-  color: #303133;
-  background-color: #F0F2F5;
+  color: #2C3E50;
+  background-color: #FFFAF5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -58,12 +58,12 @@ summary {
 // 标题标签重置
 h1, h2, h3, h4, h5, h6 {
   font-weight: 500;
-  color: #303133;
+  color: #2C3E50;
 }
 
 // 链接样式重置
 a {
-  color: #409EFF;
+  color: #4A90D9;
   text-decoration: none;
   background-color: transparent;
   outline: none;
@@ -71,11 +71,11 @@ a {
 
   &:hover,
   &:focus {
-    color: #66B1FF;
+    color: #3A7BC8;
   }
 
   &:active {
-    color: #3A8EE6;
+    color: #2E6DB5;
   }
 }
 
@@ -140,13 +140,13 @@ textarea {
 
 // 占位符样式
 ::placeholder {
-  color: #C0C4CC;
+  color: #B0B8C0;
 }
 
 // 选中文本样式
 ::selection {
   color: #FFFFFF;
-  background-color: #409EFF;
+  background-color: #4A90D9;
 }
 
 // 滚动条基础样式
@@ -160,11 +160,11 @@ textarea {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: #C0C4CC;
+  background-color: #C8C0B8;
   border-radius: 3px;
 
   &:hover {
-    background-color: #909399;
+    background-color: #A09890;
   }
 }
 

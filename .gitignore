@@ -93,5 +93,10 @@ datasets/
 *.zip
 !datasets/rsod/yolo_dataset/data.yaml
 
+# ── 运行时生成的测试图片 ──────────────────────────────
+backend/static/originals/
+backend/static/annotated/
+*.lnk
+
 _temp_diff.txt
 

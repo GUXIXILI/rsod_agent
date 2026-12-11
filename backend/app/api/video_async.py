@@ -23,7 +23,7 @@ async def detect_video_async(
     conf_threshold: float = Form(0.25, description="置信度阈值"),
     iou_threshold: float = Form(0.45, description="NMS 阈值"),
     image_size: int = Form(640, description="推理图像尺寸"),
-    frame_skip: int = Form(5, description="跳帧间隔"),
+    frame_skip: int = Form(1, description="跳帧间隔，默认 1 表示逐帧检测"),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

@@ -24,6 +24,9 @@ class AgentState(TypedDict):
     analysis_result: dict
     qa_result: str
 
+    # 标注图数据（从 detection_result 中剥离，避免 base64 进入 LLM 上下文）
+    annotation_data: dict
+
     # 最终回复
     final_response: str
 

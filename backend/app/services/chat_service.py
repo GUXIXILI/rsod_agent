@@ -280,12 +280,72 @@ class ChatService:
         }
 
     def delete_session(self, db: Session, session_id: int, user_id: int) -> bool:
-        """删除会话（含消息级联删除）"""
+        """删除会话（含消息级联删除）
+
+        采用双重保障策略：
+        1. ORM 层面：显式先删除子 ChatMessage 记录，再删除父 ChatSession
+        2. 数据库层面：ForeignKey(ondelete="CASCADE") 兜底
+        """
         session = self._get_user_session(db, session_id, user_id)
+        # 显式删除子消息（确保 ORM 级联在子记录未加载时也能正确删除）
+        from app.entity.db_models import ChatMessage
+        deleted_msgs = db.query(ChatMessage).filter(
+            ChatMessage.session_id == session_id
+        ).delete(synchronize_session=False)
+        logger.info(f"删除会话子消息: session_id={session_id}, 删除消息数={deleted_msgs}")
+        # 再删除父会话
         db.delete(session)
         db.commit()
         logger.info(f"删除会话成功: session_id={session_id}, user_id={user_id}")
         return True
+
+    def batch_delete_sessions(self, db: Session, session_ids: list[int], user_id: int) -> dict:
+        """批量删除会话（含消息级联删除）
+
+        参数：
+            db: 数据库会话
+            session_ids: 要删除的会话 ID 列表
+            user_id: 当前用户 ID（用于权限校验）
+
+        返回：
+            {"deleted_count": N} — 实际删除的会话数量
+        """
+        if not session_ids:
+            raise HTTPException(status_code=400, detail="session_ids 不能为空")
+        if not isinstance(session_ids, list):
+            raise HTTPException(status_code=400, detail="session_ids 必须是列表")
+
+        # 权限校验：仅删除属于当前用户的会话
+        from app.entity.db_models import ChatMessage
+        sessions = (
+            db.query(ChatSession)
+            .filter(
+                ChatSession.id.in_(session_ids),
+                ChatSession.user_id == user_id,
+            )
+            .all()
+        )
+        if not sessions:
+            raise HTTPException(status_code=404, detail="未找到可删除的会话")
+
+        actual_ids = [s.id for s in sessions]
+        # 显式删除子消息
+        deleted_msgs = db.query(ChatMessage).filter(
+            ChatMessage.session_id.in_(actual_ids)
+        ).delete(synchronize_session=False)
+        # 删除父会话
+        deleted_count = (
+            db.query(ChatSession)
+            .filter(ChatSession.id.in_(actual_ids))
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        logger.info(
+            f"批量删除会话完成: user_id={user_id}, "
+            f"删除会话数={deleted_count}, 删除消息数={deleted_msgs}, "
+            f"目标会话数={len(session_ids)}"
+        )
+        return {"deleted_count": deleted_count}
 
     def _get_user_session(self, db: Session, session_id: int, user_id: int) -> ChatSession:
         """获取用户所属会话（验证权限）"""
@@ -343,40 +403,20 @@ class ChatService:
 
         normalized = content.strip()
 
-        # ── 优先处理：如果用户上传了图片且消息包含"检测"关键词，直接调用单图检测 ──
-        if files and self._has_image_file(files):
-            has_detect_keyword = any(
-                kw in normalized for kw in ["检测", "识别", "看看", "分析"]
+        # ── 优先处理：根据上传文件类型直接调用对应检测工具（不依赖 LLM）──
+        file_tool_result = self._handle_file_detection(normalized, files)
+        if file_tool_result:
+            tool_name, tool_args, tool_result = file_tool_result
+            tool_calls = [{"tool": tool_name, "args": tool_args}]
+            reply = self._format_agent_response(
+                user_message=normalized,
+                tool_name=tool_name,
+                tool_description=self._TOOL_INTENT_MAP.get(tool_name, {}).get("description", "检测"),
+                tool_result=tool_result,
             )
-            if has_detect_keyword or not normalized:
-                # 提取第一个图片 URL
-                image_url = self._extract_first_image_url(files)
-                if image_url:
-                    tool_name = "detect_single_image"
-                    tool_args = {"image_path": image_url}
-                    tool_calls = [{"tool": tool_name, "args": tool_args}]
-
-                    logger.info(
-                        "Agent Stub: 检测到上传图片，直接调用单图检测, URL=%s",
-                        image_url,
-                    )
-
-                    try:
-                        tool_result = self._invoke_tool_stub(tool_name, tool_args)
-                    except Exception as e:
-                        logger.exception("Agent Stub 图片检测工具调用失败: %s", e)
-                        tool_result = f"工具调用失败：{str(e)}"
-
-                    reply = self._format_agent_response(
-                        user_message=normalized,
-                        tool_name=tool_name,
-                        tool_description="单图火焰烟雾检测",
-                        tool_result=tool_result,
-                    )
-
-                    latency_ms = int((time.time() - start_time) * 1000)
-                    tokens_used = max(1, (len(content) + len(reply) + len(tool_result)) // 2)
-                    return reply, tool_calls, tool_result, tokens_used, latency_ms
+            latency_ms = int((time.time() - start_time) * 1000)
+            tokens_used = max(1, (len(content) + len(reply) + len(tool_result)) // 2)
+            return reply, tool_calls, tool_result, tokens_used, latency_ms
 
         # ── 步骤 1：意图识别 ──
         # 根据关键词匹配，找到最可能的工具意图
@@ -415,6 +455,55 @@ class ChatService:
 
         return reply, tool_calls, tool_result, tokens_used, latency_ms
 
+    def _handle_file_detection(self, content: str, files: list):
+        """
+        根据上传文件直接路由到对应检测工具（Stub / 真实模式通用）。
+
+        仅当文件类型明确且用户意图为检测（含空消息默认检测）时触发，
+        避免用户上传文件后询问"描述内容"等非检测意图被强制检测。
+
+        Returns:
+            None: 没有可处理的文件
+            tuple: (tool_name, tool_args, tool_result)
+        """
+        if not files:
+            return None
+
+        image_urls = self._extract_file_urls(files, "image")
+        zip_urls = self._extract_file_urls(files, "zip")
+        video_urls = self._extract_file_urls(files, "video")
+
+        has_detect_keyword = any(kw in content for kw in ["检测", "识别", "看看", "分析"])
+        should_detect = has_detect_keyword or not content.strip()
+
+        tool_name = None
+        tool_args = {}
+
+        if len(image_urls) >= 2 and should_detect:
+            tool_name = "detect_batch_images"
+            tool_args = {"image_paths": image_urls, "conf": 0.25}
+        elif len(image_urls) == 1 and not zip_urls and not video_urls and should_detect:
+            tool_name = "detect_single_image"
+            tool_args = {"image_path": image_urls[0], "conf": 0.4, "iou": 0.3}
+        elif len(zip_urls) == 1 and should_detect:
+            tool_name = "detect_zip_images_file"
+            tool_args = {"zip_path": zip_urls[0], "conf": 0.25}
+        elif len(video_urls) == 1 and should_detect:
+            tool_name = "detect_video_file"
+            tool_args = {"video_path": video_urls[0], "conf": 0.25}
+
+        if not tool_name:
+            return None
+
+        logger.info("Agent Stub: 文件驱动检测, tool=%s, args=%s", tool_name, tool_args)
+        try:
+            tool_result = self._invoke_tool_stub(tool_name, tool_args)
+        except Exception as e:
+            logger.exception("Agent Stub 文件检测工具调用失败: tool=%s", tool_name)
+            tool_result = json.dumps({"error": f"检测失败：{str(e)}"}, ensure_ascii=False)
+
+        return tool_name, tool_args, tool_result
+
     def _run_agent_real(self, content: str, history: list = None, files: list = None) -> tuple:
         """
         真实模式：复用 DetectionAgent 单例执行对话。
@@ -433,8 +522,26 @@ class ChatService:
             if not detection_agent.available:
                 raise RuntimeError("DetectionAgent 不可用，请检查 LLM 配置")
 
-            # 若用户上传图片，先直接检测并把摘要注入提示词
-            if files and self._has_image_file(files):
+            # 多张图片 / ZIP / 视频：直接路由到对应批量检测工具，
+            # 避免依赖 LLM ReAct 决策导致漏检或调用错误工具。
+            if files and not self._should_preprocess_single_image(files):
+                file_tool_result = self._handle_file_detection(content, files)
+                if file_tool_result:
+                    tool_name, tool_args, tool_result_str = file_tool_result
+                    tool_calls.append({"tool": tool_name, "args": tool_args})
+                    reply_content = self._format_agent_response(
+                        user_message=content,
+                        tool_name=tool_name,
+                        tool_description=self._TOOL_INTENT_MAP.get(tool_name, {}).get("description", "检测"),
+                        tool_result=tool_result_str,
+                    )
+                    latency_ms = int((time.time() - start_time) * 1000)
+                    tokens_used = max(1, (len(content) + len(reply_content) + len(tool_result_str)) // 2)
+                    return reply_content, tool_calls, tool_result_str, tokens_used, latency_ms
+
+            # 若用户上传了恰好1张图片（无ZIP/视频），先直接检测并把摘要注入提示词
+            # 多张图片/ZIP/视频已在上方直接处理。
+            if files and self._should_preprocess_single_image(files):
                 first_image_url = self._extract_first_image_url(files)
                 if first_image_url:
                     tool_name = "detect_single_image"
@@ -520,16 +627,67 @@ class ChatService:
         for f in files:
             if not isinstance(f, dict):
                 continue
-            # 正常情况：前端应发 { url, type, name }
-            file_type = f.get("type")
-            if not file_type:
-                # 防御性兼容：前端忘记解包 res.data，发送了 { code, data: { url, type, name } }
-                file_type = f.get("data", {}).get("type")
-            if file_type == "image":
+            # 使用统一的 _get_file_type 进行类型归一化，兼容前端 MIME 类型（如 image/png）
+            if ChatService._get_file_type(f) == "image":
                 url = f.get("url") or f.get("data", {}).get("url", "")
                 if url:
                     return url
         return None
+
+    @staticmethod
+    def _get_file_type(f: dict) -> str:
+        """从文件字典中安全提取 type（兼容前端直接发送或包装在 data 中）。
+        
+        将 MIME 类型（如 video/mp4、application/zip）归一化为简单类型（video、zip、image）。
+        """
+        if not isinstance(f, dict):
+            return ""
+        file_type = f.get("type")
+        if not file_type:
+            file_type = f.get("data", {}).get("type")
+        raw_type = (file_type or "").lower()
+        # 归一化 MIME 类型为简单类型，兼容前端发送 "video/mp4" 等格式
+        if "video" in raw_type:
+            return "video"
+        if "zip" in raw_type or "compressed" in raw_type or "x-zip" in raw_type:
+            return "zip"
+        if "image" in raw_type:
+            return "image"
+        return raw_type
+
+    @staticmethod
+    def _extract_file_urls(files: list, file_type: str) -> list:
+        """从文件列表中提取指定类型的所有 URL"""
+        urls = []
+        if not files:
+            return urls
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            if ChatService._get_file_type(f) == file_type:
+                url = f.get("url") or f.get("data", {}).get("url", "")
+                if url:
+                    urls.append(url)
+        return urls
+
+    @staticmethod
+    def _should_preprocess_single_image(files: list) -> bool:
+        """判断是否应该执行单图预处理（仅当恰好1张图片、无ZIP/视频时）。
+        
+        多张图片/ZIP/视频场景应跳过预处理，让Agent通过ReAct循环自然调用批量工具。
+        """
+        if not files:
+            return False
+        image_count = 0
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            file_type = ChatService._get_file_type(f)
+            if file_type in ("zip", "video"):
+                return False  # ZIP/视频不允许预处理
+            if file_type == "image":
+                image_count += 1
+        return image_count == 1  # 仅当恰好1张图片
 
     def _match_intent(self, content: str) -> Optional[dict]:
         """
@@ -689,12 +847,30 @@ class ChatService:
 
         # 检测工具返回 JSON 时，优先展示 summary 文字，避免把 base64 输出到聊天正文
         display_result = tool_result
-        if tool_name == "detect_single_image":
+        if tool_name in ("detect_single_image", "detect_batch_images", "detect_zip_images_file", "detect_video_file"):
             try:
                 parsed = json.loads(tool_result)
                 if isinstance(parsed, dict) and "summary" in parsed:
                     display_result = parsed["summary"]
             except json.JSONDecodeError:
+                pass
+        elif tool_name == "search_knowledge":
+            try:
+                parsed = json.loads(tool_result)
+                if isinstance(parsed, dict):
+                    results = parsed.get("results", [])
+                    summary = parsed.get("summary", "")
+                    if results:
+                        lines = [summary, ""]
+                        for i, item in enumerate(results, 1):
+                            question = item.get("question", "")
+                            answer = item.get("answer", "")
+                            answer_short = answer[:100] + "..." if len(answer) > 100 else answer
+                            lines.append(f"{i}. {question}：{answer_short}")
+                        display_result = "\n".join(lines)
+                    else:
+                        display_result = summary
+            except (json.JSONDecodeError, TypeError):
                 pass
 
         return f"{prefix}\n\n{display_result}"
@@ -706,13 +882,68 @@ class ChatService:
 
         对于 detect_single_image 返回的 JSON，提取 summary 字段，
         避免将 base64 图片数据输出到聊天流中。
+        对于 search_knowledge，从 results 数组中提取每条记录的 question 和 answer 摘要。
         """
-        if tool_name == "detect_single_image":
+        if tool_name in ("detect_single_image", "detect_batch_images", "detect_zip_images_file", "detect_video_file"):
+            try:
+                parsed = json.loads(tool_result)
+                if isinstance(parsed, dict) and "summary" in parsed:
+                    summary = parsed["summary"]
+                    if tool_name == "detect_video_file":
+                        fire_count = parsed.get("fire_object_count", 0)
+                        smoke_count = parsed.get("smoke_object_count", 0)
+                        total_objects = parsed.get("total_objects", 0)
+                        fire_level = parsed.get("fire_level", "")
+                        extra_parts = []
+                        if fire_level:
+                            extra_parts.append(f"火情等级：{fire_level}")
+                        if total_objects > 0:
+                            extra_parts.append(f"检测到 {total_objects} 个目标（火焰 {fire_count} 个，烟雾 {smoke_count} 个）")
+                        if extra_parts:
+                            summary = f"{summary}\n{'，'.join(extra_parts)}"
+                        return summary
+                    elif tool_name == "detect_zip_images_file":
+                        fire_count = parsed.get("fire_object_count", 0)
+                        smoke_count = parsed.get("smoke_object_count", 0)
+                        total_objects = parsed.get("total_objects", 0)
+                        total_images = parsed.get("total_images", 0)
+                        fire_level = parsed.get("fire_level", "")
+                        extra_parts = []
+                        if fire_level:
+                            extra_parts.append(f"火情等级：{fire_level}")
+                        if total_images > 0:
+                            extra_parts.append(f"共 {total_images} 张图片")
+                        if total_objects > 0:
+                            extra_parts.append(f"检测到 {total_objects} 个目标（火焰 {fire_count} 个，烟雾 {smoke_count} 个）")
+                        if extra_parts:
+                            summary = f"{summary}\n{'，'.join(extra_parts)}"
+                        return summary
+                    return summary
+            except json.JSONDecodeError:
+                pass
+        elif tool_name == "search_knowledge":
+            try:
+                parsed = json.loads(tool_result)
+                if isinstance(parsed, dict):
+                    results = parsed.get("results", [])
+                    summary = parsed.get("summary", "")
+                    if results:
+                        lines = [summary, ""]
+                        for i, item in enumerate(results, 1):
+                            question = item.get("question", "")
+                            answer = item.get("answer", "")
+                            answer_short = answer[:100] + "..." if len(answer) > 100 else answer
+                            lines.append(f"{i}. {question}：{answer_short}")
+                        return "\n".join(lines)
+                    return summary
+            except (json.JSONDecodeError, TypeError):
+                pass
+        elif tool_name in ("query_detection_stats", "query_detection_history", "query_user_list"):
             try:
                 parsed = json.loads(tool_result)
                 if isinstance(parsed, dict) and "summary" in parsed:
                     return parsed["summary"]
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError):
                 pass
         return tool_result
 
@@ -774,18 +1005,23 @@ class ChatService:
             agent_content = data.content
             if data.files:
                 file_hints = []
+                image_urls = []
                 for f in data.files:
                     file_type = f.get("type", "file")
                     file_url = f.get("url", "")
                     file_name = f.get("name", "")
                     if file_type == "image":
-                        file_hints.append(f"用户上传了图片: {file_url}，请检测这张图片")
+                        image_urls.append(file_url)
                     elif file_type == "zip":
                         file_hints.append(f"用户上传了ZIP压缩包: {file_url}，请检测压缩包中的图片")
                     elif file_type == "video":
                         file_hints.append(f"用户上传了视频: {file_url}，请检测该视频")
                     else:
                         file_hints.append(f"用户上传了文件: {file_url}（{file_name}）")
+                if len(image_urls) >= 2:
+                    file_hints.append(f"用户上传了 {len(image_urls)} 张图片，请批量检测这些图片: {', '.join(image_urls)}")
+                elif len(image_urls) == 1:
+                    file_hints.append(f"用户上传了图片: {image_urls[0]}，请检测这张图片")
                 agent_content = "\n".join(file_hints) + "\n" + data.content
 
             # 存储用户消息到数据库
@@ -843,50 +1079,50 @@ class ChatService:
                 normalized = agent_content.strip()
                 tool_calls = []
                 tool_result = ""
+                full_content = ""
 
-                # ── 优先处理：如果用户上传了图片且消息包含"检测"关键词，直接调用单图检测 ──
-                files = data.files
-                image_detected = False
-                if files and self._has_image_file(files):
-                    has_detect_keyword = any(
-                        kw in normalized for kw in ["检测", "识别", "看看", "分析"]
-                    )
-                    if has_detect_keyword or not data.content.strip():
-                        # 提取第一个图片 URL，直接调用单图检测
-                        image_url = self._extract_first_image_url(files)
-                        if image_url:
+                # ── 重新检测关键词检测：用户未上传新图片但请求重新检测上次图片 ──
+                # 从 DetectionTask 表查询最近一次有 original_url 的已完成检测任务
+                redetect_handled = False
+                if not data.files and any(kw in data.content for kw in REDETECT_KEYWORDS):
+                    try:
+                        recent_task = db.query(DetectionTask).filter(
+                            DetectionTask.user_id == user_id,
+                            DetectionTask.original_url.isnot(None),
+                            DetectionTask.original_url != "",
+                            DetectionTask.original_url.like("http%"),
+                            DetectionTask.status == "completed",
+                        ).order_by(DetectionTask.created_at.desc()).first()
+
+                        if recent_task and recent_task.original_url:
+                            original_url = recent_task.original_url
+                            if "," in original_url:
+                                original_url = original_url.split(",")[0].strip()
+                            logger.info("SSE Stub 检测到重新检测请求，使用最近任务 original_url=%s", original_url)
+
                             tool_name = "detect_single_image"
-                            tool_args = {"image_path": image_url}
+                            tool_args = {"image_path": original_url, "conf": 0.4, "iou": 0.3}
                             tool_calls = [{"tool": tool_name, "args": tool_args}]
 
-                            logger.info(
-                                "SSE Stub: 检测到上传图片，直接调用单图检测, URL=%s",
-                                image_url,
-                            )
-
-                            # 发送工具开始事件
-                            tool_start_data = {'tool': tool_name, 'input': tool_args}
+                            tool_start_data = {"tool": tool_name, "input": tool_args}
                             yield f"event: tool_start\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
                             yield f"event: tool_call\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
 
                             try:
-                                tool_result = self._invoke_tool_stub(tool_name, tool_args)
-                                json.loads(tool_result)  # 校验返回是否为有效 JSON
+                                from app.agent.tools.detection_tool import detect_single_image
+                                tool_result = detect_single_image.invoke(tool_args)
+                                json.loads(tool_result)
                             except json.JSONDecodeError:
-                                logger.warning("SSE Stub 图片检测工具返回非 JSON 结果: %s", tool_result)
+                                logger.warning("SSE Stub 重新检测工具返回非 JSON 结果: %s", tool_result)
                                 tool_result = json.dumps({"error": f"工具返回了非 JSON 结果：{tool_result}"}, ensure_ascii=False)
                             except Exception as e:
-                                logger.exception("SSE Stub 图片检测工具调用失败: %s", e)
+                                logger.exception("SSE Stub 重新检测失败: %s", e)
                                 tool_result = json.dumps({"error": f"检测失败：{str(e)}"}, ensure_ascii=False)
 
-                            # 发送工具结束事件（含完整结果，供前端解析标注图）
-                            tool_end_data = {'tool': tool_name, 'result': tool_result}
+                            tool_end_data = {"tool": tool_name, "result": tool_result}
                             yield f"event: tool_end\ndata: {json.dumps(tool_end_data, ensure_ascii=False)}\n\n"
-
-                            # 发送专用工具结果事件，前端可据此渲染 DetectionResultCard
                             yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'result': tool_result}, ensure_ascii=False)}\n\n"
 
-                            # 发送文字摘要到聊天正文
                             display_text = self._extract_tool_result_summary(tool_name, tool_result)
                             result_content = "\n\n" + display_text
                             yield f"event: text_chunk\ndata: {json.dumps({'content': result_content}, ensure_ascii=False)}\n\n"
@@ -897,9 +1133,75 @@ class ChatService:
                                 tool_description="单图火焰烟雾检测",
                                 tool_result=tool_result,
                             )
-                            image_detected = True
+                            redetect_handled = True
+                    except Exception as e:
+                        logger.warning("SSE Stub 重新检测查询 DetectionTask 失败: %s", e)
 
-                if not image_detected:
+                # ── 优先处理：根据上传文件类型直接调用对应检测工具（不依赖 LLM）──
+                files = data.files
+                image_detected = False
+                if files:
+                    image_urls = self._extract_file_urls(files, "image")
+                    zip_urls = self._extract_file_urls(files, "zip")
+                    video_urls = self._extract_file_urls(files, "video")
+
+                    has_detect_keyword = any(kw in normalized for kw in ["检测", "识别", "看看", "分析"])
+                    should_detect = has_detect_keyword or not data.content.strip()
+
+                    tool_name = None
+                    tool_args = {}
+                    if len(image_urls) >= 2 and should_detect:
+                        tool_name = "detect_batch_images"
+                        tool_args = {"image_paths": image_urls, "conf": 0.25}
+                    elif len(image_urls) == 1 and not zip_urls and not video_urls and should_detect:
+                        tool_name = "detect_single_image"
+                        tool_args = {"image_path": image_urls[0], "conf": 0.4, "iou": 0.3}
+                    elif len(zip_urls) == 1 and should_detect:
+                        tool_name = "detect_zip_images_file"
+                        tool_args = {"zip_path": zip_urls[0], "conf": 0.25}
+                    elif len(video_urls) == 1 and should_detect:
+                        tool_name = "detect_video_file"
+                        tool_args = {"video_path": video_urls[0], "conf": 0.25}
+
+                    if tool_name:
+                        tool_calls = [{"tool": tool_name, "args": tool_args}]
+                        logger.info("SSE Stub: 文件驱动检测, tool=%s, args=%s", tool_name, tool_args)
+
+                        tool_start_data = {'tool': tool_name, 'input': tool_args}
+                        yield f"event: tool_start\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
+                        yield f"event: tool_call\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
+
+                        try:
+                            tool_result = self._invoke_tool_stub(tool_name, tool_args)
+                            json.loads(tool_result)  # 校验返回是否为有效 JSON
+                        except json.JSONDecodeError:
+                            logger.warning("SSE Stub 检测工具返回非 JSON 结果: %s", tool_result)
+                            tool_result = json.dumps({"error": f"工具返回了非 JSON 结果：{tool_result}"}, ensure_ascii=False)
+                        except Exception as e:
+                            logger.exception("SSE Stub 检测工具调用失败: %s", e)
+                            tool_result = json.dumps({"error": f"检测失败：{str(e)}"}, ensure_ascii=False)
+
+                        # 发送工具结束事件（含完整结果，供前端解析标注图）
+                        tool_end_data = {'tool': tool_name, 'result': tool_result}
+                        yield f"event: tool_end\ndata: {json.dumps(tool_end_data, ensure_ascii=False)}\n\n"
+
+                        # 发送专用工具结果事件，前端可据此渲染 DetectionResultCard
+                        yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'result': tool_result}, ensure_ascii=False)}\n\n"
+
+                        # 发送文字摘要到聊天正文
+                        display_text = self._extract_tool_result_summary(tool_name, tool_result)
+                        result_content = "\n\n" + display_text
+                        yield f"event: text_chunk\ndata: {json.dumps({'content': result_content}, ensure_ascii=False)}\n\n"
+
+                        full_content = self._format_agent_response(
+                            user_message=normalized,
+                            tool_name=tool_name,
+                            tool_description=self._TOOL_INTENT_MAP.get(tool_name, {}).get("description", "检测"),
+                            tool_result=tool_result,
+                        )
+                        image_detected = True
+
+                if not image_detected and not redetect_handled:
                     matched_tool = self._match_intent(normalized)
 
                     if matched_tool:
@@ -958,6 +1260,7 @@ class ChatService:
                                 DetectionTask.user_id == user_id,
                                 DetectionTask.original_url.isnot(None),
                                 DetectionTask.original_url != "",
+                                DetectionTask.original_url.like("http%"),
                                 DetectionTask.status == "completed",
                             ).order_by(DetectionTask.created_at.desc()).first()
 
@@ -1013,9 +1316,97 @@ class ChatService:
                             # 查 DB 失败不影响正常流程，让 LLM 自然回复
                             logger.warning("重新检测查询 DetectionTask 失败: %s", e)
 
-                    # 若用户上传了图片，先直接调用检测工具，避免把 base64 标注图
+                    # 多张图片 / ZIP / 视频：直接路由到对应批量检测工具，
+                    # 避免依赖 LLM ReAct 决策导致漏检或调用错误工具。
+                    if data.files and not self._should_preprocess_single_image(data.files):
+                        file_tool_result = await asyncio.get_event_loop().run_in_executor(
+                            None,
+                            lambda: self._handle_file_detection(data.content, data.files),
+                        )
+                        if file_tool_result:
+                            tool_name, tool_args, tool_result = file_tool_result
+                            tool_calls.append({"tool": tool_name, "args": tool_args})
+
+                            tool_start_data = {"tool": tool_name, "input": tool_args}
+                            yield f"event: tool_start\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
+                            yield f"event: tool_call\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
+
+                            try:
+                                json.loads(tool_result)  # 校验返回是否为有效 JSON
+                            except json.JSONDecodeError:
+                                logger.warning("真实模式批量/文件检测工具返回非 JSON 结果: %s", tool_result)
+                                tool_result = json.dumps({"error": f"工具返回了非 JSON 结果：{tool_result}"}, ensure_ascii=False)
+
+                            tool_end_data = {"tool": tool_name, "result": tool_result}
+                            yield f"event: tool_end\ndata: {json.dumps(tool_end_data, ensure_ascii=False)}\n\n"
+                            yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'result': tool_result}, ensure_ascii=False)}\n\n"
+
+                            display_text = self._extract_tool_result_summary(tool_name, tool_result)
+                            result_content = "\n\n" + display_text
+                            yield f"event: text_chunk\ndata: {json.dumps({'content': result_content}, ensure_ascii=False)}\n\n"
+
+                            try:
+                                detect_result = json.loads(tool_result)
+                                summary = detect_result.get("summary", "检测完成")
+                            except (json.JSONDecodeError, TypeError):
+                                summary = "检测完成，但无法解析详细结果。"
+                            full_content = f"根据检测结果：{summary}"
+                            for offset in range(0, len(full_content), 8):
+                                chunk = full_content[offset:offset + 8]
+                                yield f"event: text_chunk\ndata: {json.dumps({'content': chunk}, ensure_ascii=False)}\n\n"
+
+                            # 发送 annotation_image SSE 事件，携带标注图片/视频 URL 供前端渲染
+                            try:
+                                detect_result = json.loads(tool_result)
+                                if tool_name == "detect_video_file":
+                                    # 视频检测结果中 fire_count/smoke_count 在 data 子对象中
+                                    video_data = detect_result.get("data", {})
+                                    annotation_data = {
+                                        "media_type": "video",
+                                        "annotated_video_url": detect_result.get("annotated_video_url", ""),
+                                        "original_video_url": detect_result.get("original_video_url", ""),
+                                        "summary": detect_result.get("summary", ""),
+                                        "fire_object_count": video_data.get("fire_count", 0),
+                                        "smoke_object_count": video_data.get("smoke_count", 0),
+                                        "total_objects": video_data.get("fire_count", 0) + video_data.get("smoke_count", 0),
+                                        "fire_level": video_data.get("fire_level", ""),
+                                    }
+                                    yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
+                                elif tool_name == "detect_zip_images_file":
+                                    zip_data = detect_result.get("data", {})
+                                    annotation_data = {
+                                        "media_type": "zip",
+                                        "annotated_images": detect_result.get("annotated_images", []),
+                                        "summary": detect_result.get("summary", ""),
+                                        "total_images": zip_data.get("total", 0),
+                                        "fire_object_count": zip_data.get("fire_detected", 0),
+                                        "smoke_object_count": zip_data.get("smoke_detected", 0),
+                                        "total_objects": zip_data.get("fire_detected", 0) + zip_data.get("smoke_detected", 0),
+                                        "fire_level": detect_result.get("fire_level", ""),
+                                    }
+                                    yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
+                                elif tool_name == "detect_batch_images":
+                                    batch_data = detect_result.get("data", {})
+                                    annotation_data = {
+                                        "media_type": "batch",
+                                        "annotated_images": detect_result.get("annotated_images", []),
+                                        "summary": detect_result.get("summary", ""),
+                                        "total_images": batch_data.get("total", 0),
+                                        "fire_object_count": batch_data.get("fire_detected", 0),
+                                        "smoke_object_count": batch_data.get("smoke_detected", 0),
+                                        "total_objects": batch_data.get("fire_detected", 0) + batch_data.get("smoke_detected", 0),
+                                        "fire_level": detect_result.get("fire_level", ""),
+                                    }
+                                    yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
+                            except Exception:
+                                pass
+
+                            skip_agent = True
+
+                    # 若用户上传了恰好1张图片（无ZIP/视频），先直接调用检测工具，避免把 base64 标注图
                     # 送入 LLM 上下文导致 token 超限；只把文字摘要交给 Agent。
-                    if data.files and self._has_image_file(data.files):
+                    # 多张图片/ZIP/视频已在上方直接处理。
+                    if data.files and self._should_preprocess_single_image(data.files):
                         first_image_url = self._extract_first_image_url(data.files)
                         if first_image_url:
                             tool_name = "detect_single_image"
@@ -1045,6 +1436,22 @@ class ChatService:
                             tool_end_data = {"tool": tool_name, "result": tool_result}
                             yield f"event: tool_end\ndata: {json.dumps(tool_end_data, ensure_ascii=False)}\n\n"
                             yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'result': tool_result}, ensure_ascii=False)}\n\n"
+
+                            # 发送 annotation_image SSE 事件，携带标注图供前端渲染
+                            try:
+                                detect_result = json.loads(tool_result)
+                                annotation_data = {
+                                    "type": "single",
+                                    "annotated_image_url": detect_result.get("annotated_image_url", detect_result.get("annotated_image", "")),
+                                    "annotated_image_base64": detect_result.get("annotated_image_base64", ""),
+                                    "summary": detect_result.get("summary", ""),
+                                    "fire_count": detect_result.get("fire_count", 0),
+                                    "smoke_count": detect_result.get("smoke_count", 0),
+                                    "total_detections": detect_result.get("total_detections", 0),
+                                }
+                                yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
+                            except Exception as e:
+                                logger.exception("annotation_image SSE 事件发送失败(单图): tool=%s", tool_name)
 
                             # 在聊天正文显示文字摘要
                             display_text = self._extract_tool_result_summary(tool_name, tool_result)
@@ -1246,18 +1653,24 @@ class ChatService:
             agent_content = data.content
             if data.files:
                 file_hints = []
+                image_urls = []  # 收集所有图片 URL
                 for f in data.files:
                     file_type = f.get("type", "")
                     file_url = f.get("url", "")
                     file_name = f.get("name", "")
                     if file_type == "image":
-                        file_hints.append(f"[附件图片路径: {file_url}]")
+                        image_urls.append(file_url)
                     elif file_type == "zip":
-                        file_hints.append(f"[附件ZIP路径: {file_url}]")
+                        file_hints.append(f"[附件图片路径: {file_url}]")  # 改用 [附件图片路径:] 格式，detection_node 通过.zip后缀识别
                     elif file_type == "video":
                         file_hints.append(f"[附件视频路径: {file_url}]")
                     else:
                         file_hints.append(f"[附件文件: {file_url}（{file_name}）]")
+                # 多张图片时合并为批量格式
+                if len(image_urls) >= 2:
+                    file_hints.append(f"[附件多张图片路径: {', '.join(image_urls)}]")
+                elif len(image_urls) == 1:
+                    file_hints.append(f"[附件图片路径: {image_urls[0]}]")
                 agent_content = "\n".join(file_hints) + "\n" + data.content
 
             # 存储用户消息
@@ -1299,88 +1712,181 @@ class ChatService:
             start_time = time.time()
 
             try:
-                # 尝试构建 LangGraph 多Agent 工作流
-                from app.agent.graph import build_agent_graph
-                from app.agent.nodes import detection_node, analysis_node, qa_node
-                from langchain_core.messages import HumanMessage, SystemMessage
+                # ── 重新检测逻辑：用户未上传新图片但请求重新检测上次图片 ──
+                # 从 DetectionTask 表查询最近一次有 original_url 的已完成检测任务
+                if not data.files and any(kw in data.content for kw in REDETECT_KEYWORDS):
+                    try:
+                        recent_task = db.query(DetectionTask).filter(
+                            DetectionTask.user_id == user_id,
+                            DetectionTask.original_url.isnot(None),
+                            DetectionTask.original_url != "",
+                            DetectionTask.original_url.like("http%"),
+                            DetectionTask.status == "completed",
+                        ).order_by(DetectionTask.created_at.desc()).first()
 
-                # 获取 LLM 实例
-                from app.agent.detection_agent import detection_agent
-                if not detection_agent.available:
-                    raise RuntimeError("DetectionAgent 不可用，降级到单Agent模式")
+                        if recent_task and recent_task.original_url:
+                            original_url = recent_task.original_url
+                            if "," in original_url:
+                                original_url = original_url.split(",")[0].strip()
+                            logger.info("多Agent 检测到重新检测请求，使用最近任务 original_url=%s", original_url)
 
-                llm = detection_agent.llm
-                if not llm:
-                    raise RuntimeError("LLM 未初始化，降级到单Agent模式")
+                            # 直接调用检测工具（不经过 Supervisor 路由和 LLM）
+                            tool_name = "detect_single_image"
+                            tool_args = {"image_path": original_url, "conf": 0.4, "iou": 0.3}
 
-                # 构建图
-                graph = build_agent_graph(llm, detection_node, analysis_node, qa_node)
+                            tool_start_data = {"tool": tool_name, "input": tool_args}
+                            yield f"event: tool_start\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
+                            yield f"event: tool_call\ndata: {json.dumps(tool_start_data, ensure_ascii=False)}\n\n"
 
-                # 准备初始状态
-                initial_state = {
-                    "messages": [HumanMessage(content=agent_content)],
-                    "user_id": user_id,
-                    "session_id": str(session.id),
-                }
+                            from app.agent.tools.detection_tool import detect_single_image
+                            try:
+                                loop = asyncio.get_event_loop()
+                                tool_result_str = await loop.run_in_executor(
+                                    None,
+                                    lambda: detect_single_image.invoke(tool_args),
+                                )
+                                detect_result = json.loads(tool_result_str)
+                            except json.JSONDecodeError:
+                                logger.warning("重新检测工具返回非 JSON 结果: %s", tool_result_str)
+                                detect_result = {"error": "工具返回了非 JSON 结果"}
+                            except Exception as e:
+                                logger.exception("重新检测图片预处理失败")
+                                detect_result = {"error": f"检测失败：{str(e)}"}
 
-                # 发送 agent_chain 事件：开始 Supervisor 路由
-                chain_data = {
-                    "agents": ["supervisor", "detection", "analysis", "qa", "summarize"],
-                    "current": "supervisor",
-                    "status": "routing",
-                }
-                yield f"event: agent_chain\ndata: {json.dumps(chain_data, ensure_ascii=False)}\n\n"
+                            # 提取标注图数据，发送 annotation_image 事件
+                            annotation_data = None
+                            if "annotated_image_base64" in detect_result:
+                                annotation_data = {
+                                    "annotated_image_base64": detect_result.pop("annotated_image_base64"),
+                                    "annotated_image_url": detect_result.get("annotated_image_url", ""),
+                                    "summary": detect_result.get("summary", ""),
+                                    "fire_level": detect_result.get("fire_level", ""),
+                                    "fire_object_count": detect_result.get("fire_object_count", 0),
+                                    "smoke_object_count": detect_result.get("smoke_object_count", 0),
+                                    "total_objects": detect_result.get("total_objects", 0),
+                                }
+                            if annotation_data:
+                                yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
 
-                full_content = ""
-                knowledge_sources = []
+                            # 发送工具结束事件
+                            tool_end_data = {"tool": tool_name, "result": json.dumps(detect_result, ensure_ascii=False)}
+                            yield f"event: tool_end\ndata: {json.dumps(tool_end_data, ensure_ascii=False)}\n\n"
+                            yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'result': json.dumps(detect_result, ensure_ascii=False)}, ensure_ascii=False)}\n\n"
 
-                # 流式执行 LangGraph
-                async for event in graph.astream(initial_state):
-                    for node_name, node_output in event.items():
-                        # 发送 agent_chain 事件
-                        chain_data = {
-                            "agents": ["supervisor", "detection", "analysis", "qa", "summarize"],
-                            "current": node_name,
-                            "status": "running",
-                        }
-                        yield f"event: agent_chain\ndata: {json.dumps(chain_data, ensure_ascii=False)}\n\n"
+                            # 发送文字摘要
+                            summary = detect_result.get("summary", "检测完成")
+                            full_content = f"已对上次上传的图片重新检测，结果如下：\n{summary}"
+                            for offset in range(0, len(full_content), 8):
+                                chunk = full_content[offset:offset + 8]
+                                yield f"event: text_chunk\ndata: {json.dumps({'content': chunk}, ensure_ascii=False)}\n\n"
 
-                        if node_name == "supervisor":
-                            next_agent = node_output.get("next_agent", "unknown")
-                            logger.info("Supervisor 路由到: %s", next_agent)
+                            # 跳过后续 LangGraph 流程
+                            skip_graph = True
+                        else:
+                            logger.info("未找到可重新检测的任务，走正常多Agent流程")
+                            skip_graph = False
+                    except Exception as e:
+                        logger.warning("重新检测查询 DetectionTask 失败: %s", e)
+                        skip_graph = False
+                else:
+                    skip_graph = False
 
-                        elif node_name == "detection":
-                            detection_result = node_output.get("detection_result", {})
-                            if detection_result:
-                                result_text = json.dumps(detection_result, ensure_ascii=False)
-                                yield f"event: text_chunk\ndata: {json.dumps({'content': '检测完成...'}, ensure_ascii=False)}\n\n"
+                if not skip_graph:
+                    # 尝试构建 LangGraph 多Agent 工作流
+                    from app.agent.graph import build_agent_graph
+                    from app.agent.nodes import detection_node, analysis_node, qa_node
+                    from langchain_core.messages import HumanMessage, SystemMessage
 
-                        elif node_name == "analysis":
-                            analysis_result = node_output.get("analysis_result", {})
-                            if analysis_result:
-                                result_text = json.dumps(analysis_result, ensure_ascii=False)
-                                yield f"event: text_chunk\ndata: {json.dumps({'content': '分析完成...'}, ensure_ascii=False)}\n\n"
+                    # 获取 LLM 实例
+                    from app.agent.detection_agent import detection_agent
+                    if not detection_agent.available:
+                        raise RuntimeError("DetectionAgent 不可用，降级到单Agent模式")
 
-                        elif node_name == "qa":
-                            qa_result = node_output.get("qa_result", {})
-                            if qa_result and isinstance(qa_result, dict) and "error" not in qa_result:
-                                yield f"event: text_chunk\ndata: {json.dumps({'content': '知识检索完成...'}, ensure_ascii=False)}\n\n"
+                    llm = detection_agent.llm
+                    if not llm:
+                        raise RuntimeError("LLM 未初始化，降级到单Agent模式")
 
-                        elif node_name == "summarize":
-                            final_response = node_output.get("final_response", "")
-                            if final_response:
-                                full_content = final_response
-                                # 流式输出最终回复
-                                for offset in range(0, len(full_content), 8):
-                                    chunk = full_content[offset:offset + 8]
-                                    yield f"event: text_chunk\ndata: {json.dumps({'content': chunk}, ensure_ascii=False)}\n\n"
+                    # 构建图
+                    graph = build_agent_graph(llm, detection_node, analysis_node, qa_node)
 
-                            knowledge_sources = node_output.get("knowledge_sources", [])
-                            if knowledge_sources:
-                                yield f"event: knowledge_sources\ndata: {json.dumps({'sources': knowledge_sources}, ensure_ascii=False)}\n\n"
+                    # 准备初始状态
+                    initial_state = {
+                        "messages": [HumanMessage(content=agent_content)],
+                        "user_id": user_id,
+                        "session_id": str(session.id),
+                    }
 
-                if not full_content:
-                    full_content = "抱歉，无法处理您的请求。"
+                    # 发送 agent_chain 事件：开始 Supervisor 路由
+                    chain_data = {
+                        "agents": ["supervisor", "detection", "analysis", "qa", "summarize"],
+                        "current": "supervisor",
+                        "status": "routing",
+                    }
+                    yield f"event: agent_chain\ndata: {json.dumps(chain_data, ensure_ascii=False)}\n\n"
+
+                    full_content = ""
+                    knowledge_sources = []
+
+                    # 流式执行 LangGraph
+                    async for event in graph.astream(initial_state):
+                        for node_name, node_output in event.items():
+                            # 发送 agent_chain 事件
+                            chain_data = {
+                                "agents": ["supervisor", "detection", "analysis", "qa", "summarize"],
+                                "current": node_name,
+                                "status": "running",
+                            }
+                            yield f"event: agent_chain\ndata: {json.dumps(chain_data, ensure_ascii=False)}\n\n"
+
+                            if node_name == "supervisor":
+                                next_agent = node_output.get("next_agent", "unknown")
+                                logger.info("Supervisor 路由到: %s", next_agent)
+
+                            elif node_name == "detection":
+                                detection_result = node_output.get("detection_result", {})
+                                annotation_data = node_output.get("annotation_data", {})
+
+                                if detection_result and not detection_result.get("error"):
+                                    # 检测成功：发送标注图数据给前端
+                                    if annotation_data:
+                                        yield f"event: annotation_image\ndata: {json.dumps(annotation_data, ensure_ascii=False)}\n\n"
+
+                                    # 发送检测结果文字摘要
+                                    summary = detection_result.get("summary", "检测完成")
+                                    result_content = "\n\n" + summary
+                                    yield f"event: text_chunk\ndata: {json.dumps({'content': result_content}, ensure_ascii=False)}\n\n"
+
+                                    full_content = summary
+                                    logger.info("Detection 成功，已直接发送结果（跳过 summarize）")
+                                else:
+                                    error_msg = detection_result.get("error", "检测失败")
+                                    yield f"event: text_chunk\ndata: {json.dumps({'content': f'检测完成，但出现问题：{error_msg}'}, ensure_ascii=False)}\n\n"
+
+                            elif node_name == "analysis":
+                                analysis_result = node_output.get("analysis_result", {})
+                                if analysis_result:
+                                    yield f"event: text_chunk\ndata: {json.dumps({'content': '分析完成...'}, ensure_ascii=False)}\n\n"
+
+                            elif node_name == "qa":
+                                qa_result = node_output.get("qa_result", {})
+                                if qa_result and isinstance(qa_result, dict) and "error" not in qa_result:
+                                    yield f"event: text_chunk\ndata: {json.dumps({'content': '知识检索完成...'}, ensure_ascii=False)}\n\n"
+
+                            elif node_name == "summarize":
+                                final_response = node_output.get("final_response", "")
+                                if final_response:
+                                    full_content = final_response
+                                    # 流式输出最终回复
+                                    for offset in range(0, len(full_content), 8):
+                                        chunk = full_content[offset:offset + 8]
+                                        yield f"event: text_chunk\ndata: {json.dumps({'content': chunk}, ensure_ascii=False)}\n\n"
+
+                                knowledge_sources = node_output.get("knowledge_sources", [])
+                                if knowledge_sources:
+                                    yield f"event: knowledge_sources\ndata: {json.dumps({'sources': knowledge_sources}, ensure_ascii=False)}\n\n"
+
+                    if not full_content:
+                        full_content = "抱歉，无法处理您的请求。"
 
             except Exception as graph_error:
                 logger.warning("LangGraph 多Agent 初始化失败，降级到单Agent模式: %s", graph_error)

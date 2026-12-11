@@ -26,9 +26,14 @@ class SupervisorAgent:
 
     def route(self, state: dict) -> dict:
         """路由：识别用户意图，决定交给哪个 Agent"""
+        last_message = state["messages"][-1]
+        user_content = getattr(last_message, "content", "") or ""
+        if not user_content.strip():
+            logger.warning("Supervisor 收到空消息，降级为 qa")
+            return {"next_agent": "qa"}
         messages = [
             SystemMessage(content=SUPERVISOR_ROUTING_PROMPT),
-            state["messages"][-1],  # 最新用户消息
+            last_message,
         ]
         try:
             response = self.llm.invoke(messages)

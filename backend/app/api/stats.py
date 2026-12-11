@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
+from app.core.deps import get_admin_user
 from app.database.session import get_db
 from app.services.stats_service import stats_service
 
@@ -18,7 +19,7 @@ router = APIRouter(tags=["stats"])
 
 @router.get("/overview")
 def get_overview(
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
     """获取总览统计数据"""
@@ -40,7 +41,7 @@ def get_fire_level_distribution(
 @router.get("/trend")
 def get_trend(
     days: int = Query(7, ge=1, le=90, description="统计天数"),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_admin_user),
     db: Session = Depends(get_db),
 ):
     """获取检测趋势"""

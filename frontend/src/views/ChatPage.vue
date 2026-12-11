@@ -361,7 +361,8 @@ async function handleSend({ text, files }) {
 
   let fullContent = ''
 
-  const stop = streamChat('/api/chat/messages/stream', requestBody, {
+  const apiEndpoint = agentStore.agentMode === 'multi' ? '/api/chat/multi-agent' : '/api/chat/messages/stream'
+  const stop = streamChat(apiEndpoint, requestBody, {
     onMessage: (data) => {
       const lastMsg = agentStore.getLastAssistantMessage()
       if (!lastMsg) return
@@ -507,6 +508,28 @@ async function handleSend({ text, files }) {
             status: data.status,
             timestamp: Date.now(),
           })
+          break
+
+        case 'annotation_image':
+          // 标注图数据事件（单图/批量/视频通用）
+          if (!lastMsg.detectionResult) {
+            lastMsg.detectionResult = {}
+          }
+          lastMsg.detectionResult = {
+            ...lastMsg.detectionResult,
+            annotated_image_url: data.annotated_image_url,
+            annotated_image_base64: data.annotated_image_base64,
+            annotated_images: data.annotated_images,
+            annotated_video_url: data.annotated_video_url,
+            summary: data.summary,
+            fire_level: data.fire_level,
+            fire_object_count: data.fire_object_count,
+            smoke_object_count: data.smoke_object_count,
+            total_objects: data.total_objects,
+            total_images: data.total_images,
+            type: data.media_type,
+          }
+          lastMsg.loading = false
           break
 
         case 'knowledge_sources':
@@ -760,25 +783,25 @@ async function pollVideoProgress(taskId) {
     const poll = async () => {
       try {
         const result = await getVideoStatus(taskId)
-        if (result.status === 'completed') {
+        if (result.data.status === 'completed') {
           const lastMsg = agentStore.getLastAssistantMessage()
           if (lastMsg) {
-            lastMsg.content = `视频检测完成！发现 ${result.total_objects || 0} 个目标。`
+            lastMsg.content = `视频检测完成！发现 ${result.data.total_objects || 0} 个目标。`
             lastMsg.loading = false
-            lastMsg.detectionResult = result
+            lastMsg.detectionResult = result.data
           }
           resolve(result)
-        } else if (result.status === 'failed') {
+        } else if (result.data.status === 'failed') {
           const lastMsg = agentStore.getLastAssistantMessage()
           if (lastMsg) {
-            lastMsg.content = `视频检测失败：${result.error_message || '未知错误'}`
+            lastMsg.content = `视频检测失败：${result.data.error_message || '未知错误'}`
             lastMsg.loading = false
             lastMsg.error = true
           }
           resolve(null)
         } else {
           const lastMsg = agentStore.getLastAssistantMessage()
-          if (lastMsg) lastMsg.content = `视频检测中... ${result.progress || 0}%`
+          if (lastMsg) lastMsg.content = `视频检测中... ${result.data.progress || 0}%`
           setTimeout(poll, pollInterval)
         }
       } catch (err) {
@@ -800,6 +823,7 @@ onMounted(async () => {
   const token = localStorage.getItem('rsod_token')
   if (token) {
     await agentStore.fetchSessions()
+    await agentStore.fetchAgentMode()
   }
   if (agentStore.messages.length === 0) {
     // 欢迎消息在模板中通过 v-if 处理
@@ -811,15 +835,15 @@ onMounted(async () => {
 $chat-sidebar-top-height: 57px;
 $chat-header-height: 52px;
 $chat-input-area-height: 80px;
-$color-main-dark: #a9a6a2;
-$color-main-light: #dcc9b7;
+$color-main-dark: #4A90D9;
+$color-main-light: #87CEEB;
 
 .chat-page {
   display: flex;
   width: calc(100% + 40px);
   height: calc(100vh - $header-height);
   margin: -20px;
-  background: #f5f6f7;
+  background: #FFFAF5;
   overflow: hidden;
 
   /* 左侧会话列表：宽度固定 260px，独立滚动 */
@@ -828,7 +852,7 @@ $color-main-light: #dcc9b7;
     flex-shrink: 0;
     height: 100%;
     background: #fff;
-    border-right: 1px solid #e4e7ed;
+    border-right: 1px solid #E8E0D8;
     display: flex;
     flex-direction: column;
   }
@@ -848,7 +872,7 @@ $color-main-light: #dcc9b7;
   flex-direction: column;
   min-width: 0;
   height: 100%;
-  background: #f5f6f7;
+  background: #FFF8F0;
   overflow: hidden;
 }
 
@@ -860,7 +884,7 @@ $color-main-light: #dcc9b7;
   padding: 0 20px;
   height: $chat-header-height;
   background: #fff;
-  border-bottom: 1px solid #e4e7ed;
+  border-bottom: 1px solid #E8E0D8;
   flex-shrink: 0;
 }
 
@@ -872,7 +896,7 @@ $color-main-light: #dcc9b7;
 .header-title {
   font-size: 17px;
   font-weight: 600;
-  color: #303133;
+  color: #2C3E50;
 }
 
 .header-actions {
@@ -885,7 +909,7 @@ $color-main-light: #dcc9b7;
     border-color: $color-main-dark;
 
     &:hover {
-      background-color: rgba(169, 166, 162, 0.1);
+      background-color: rgba(74, 144, 217, 0.1);
       border-color: $color-main-dark;
       color: $color-main-dark;
     }
@@ -894,8 +918,7 @@ $color-main-light: #dcc9b7;
 
 /* ── 消息列表 ── */
 .message-list {
-  height: calc(100vh - $header-height - $chat-header-height - $chat-input-area-height);
-  flex: 1 1 auto;
+  flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 20px 16px;
@@ -919,13 +942,13 @@ $color-main-light: #dcc9b7;
 .welcome-area h2 {
   font-size: 22px;
   font-weight: 600;
-  color: #303133;
+  color: #2C3E50;
   margin: 0 0 8px;
 }
 
 .welcome-desc {
   font-size: 15px;
-  color: #909399;
+  color: #7F8C8D;
   margin: 0 0 32px;
 }
 
@@ -940,17 +963,17 @@ $color-main-light: #dcc9b7;
   gap: 6px;
   padding: 10px 20px;
   background: #fff;
-  border: 1px solid #e4e7ed;
+  border: 1px solid #E8E0D8;
   border-radius: 8px;
   font-size: 14px;
-  color: #606266;
+  color: #5A6C7D;
   cursor: pointer;
   transition: all 0.2s;
 
   &:hover {
     border-color: $color-main-dark;
     color: $color-main-dark;
-    background: rgba(169, 166, 162, 0.08);
+    background: rgba(74, 144, 217, 0.06);
   }
 }
 
@@ -990,7 +1013,7 @@ $color-main-light: #dcc9b7;
 
 .assistant-bubble {
   background: #fff;
-  border: 1px solid #e4e7ed;
+  border: 1px solid #E8E0D8;
   border-bottom-left-radius: 4px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
 }
@@ -1085,7 +1108,7 @@ $color-main-light: #dcc9b7;
 
 .thinking-text {
   font-size: 14px;
-  color: #909399;
+  color: #7F8C8D;
   font-style: italic;
 }
 
@@ -1114,9 +1137,9 @@ $color-main-light: #dcc9b7;
 .tool-timeline {
   margin-top: 12px;
   padding: 8px 12px;
-  background: #fafafa;
+  background: #FFF8F0;
   border-radius: 8px;
-  border: 1px solid #f0f0f0;
+  border: 1px solid #EDE6DE;
 }
 
 .tool-timeline-item {
@@ -1126,7 +1149,7 @@ $color-main-light: #dcc9b7;
   padding: 6px 0;
   font-size: 14px;
   &:not(:last-child) {
-    border-bottom: 1px dashed #e8e8e8;
+    border-bottom: 1px dashed #E8E0D8;
   }
 }
 
@@ -1142,7 +1165,7 @@ $color-main-light: #dcc9b7;
   display: flex;
   align-items: center;
   gap: 6px;
-  color: #67c23a;
+  color: #7EC850;
   font-size: 14px;
 }
 
@@ -1156,7 +1179,7 @@ $color-main-light: #dcc9b7;
 
 .tool-result-detail {
   font-size: 13px;
-  color: #606266;
+  color: #5A6C7D;
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 300px;
@@ -1174,14 +1197,14 @@ $color-main-light: #dcc9b7;
 .agent-chain {
   margin-top: 12px;
   padding: 8px 12px;
-  background: rgba(169, 166, 162, 0.08);
+  background: rgba(74, 144, 217, 0.06);
   border-radius: 8px;
-  border: 1px solid rgba(169, 166, 162, 0.15);
+  border: 1px solid rgba(74, 144, 217, 0.12);
 }
 
 .agent-chain-title {
   font-size: 13px;
-  color: #909399;
+  color: #7F8C8D;
   margin-bottom: 6px;
 }
 
@@ -1196,7 +1219,7 @@ $color-main-light: #dcc9b7;
   font-size: 13px;
   padding: 2px 8px;
   border-radius: 4px;
-  background: rgba(169, 166, 162, 0.1);
+  background: rgba(74, 144, 217, 0.08);
   color: $color-main-dark;
   font-weight: 500;
 
@@ -1207,13 +1230,13 @@ $color-main-light: #dcc9b7;
   }
 
   &.agent-chain-step-completed {
-    background: #e8f5e9;
-    color: #67c23a;
+    background: #EDF7E8;
+    color: #7EC850;
   }
 }
 
 .agent-chain-arrow {
-  color: #c0c4cc;
+  color: #C8C0B8;
   margin: 0 2px;
 }
 
@@ -1226,14 +1249,14 @@ $color-main-light: #dcc9b7;
 .knowledge-sources {
   margin-top: 12px;
   padding: 8px 12px;
-  background: #fafafa;
+  background: #FFF8F0;
   border-radius: 8px;
-  border: 1px solid #f0f0f0;
+  border: 1px solid #EDE6DE;
 }
 
 .knowledge-sources-title {
   font-size: 13px;
-  color: #909399;
+  color: #7F8C8D;
   margin-bottom: 6px;
 }
 
@@ -1245,7 +1268,7 @@ $color-main-light: #dcc9b7;
   font-size: 13px;
 
   &:not(:last-child) {
-    border-bottom: 1px dashed #e8e8e8;
+    border-bottom: 1px dashed #E8E0D8;
   }
 }
 
@@ -1258,62 +1281,62 @@ $color-main-light: #dcc9b7;
 }
 
 .knowledge-source-similarity {
-  color: #909399;
+  color: #7F8C8D;
   flex-shrink: 0;
 }
 :deep(.el-button--primary) {
-  background-color: #dcc9b7;    
-  border-color: #dcc9b7;
-  color: #303133;
+  background-color: #4A90D9;    
+  border-color: #4A90D9;
+  color: #fff;
   &:hover {
-    background-color: #c9b59f; 
-    border-color: #c9b59f;
+    background-color: #3A7BC8; 
+    border-color: #3A7BC8;
   }
   &:active {
-    background-color: #b8a38c;
-    border-color: #b8a38c;
+    background-color: #2E6DB5;
+    border-color: #2E6DB5;
   }
 }
 
 :deep(.el-button--primary.is-text) {
-  color: #dcc9b7;
+  color: #4A90D9;
   background: transparent;
   border: none;
   &:hover {
-    color: #c9b59f;
+    color: #3A7BC8;
   }
   &:active {
-    color: #b8a38c;
+    color: #2E6DB5;
   }
 }
 
 :deep(.el-button--default) {
   &:hover {
-    color: #dcc9b7;
-    border-color: #dcc9b7;
+    color: #4A90D9;
+    border-color: #4A90D9;
   }
   &:active {
-    color: #b8a38c;
-    border-color: #b8a38c;
+    color: #2E6DB5;
+    border-color: #2E6DB5;
   }
 }
 
 :deep(.el-button.is-active) {
-  background-color: #dcc9b7;
-  border-color: #dcc9b7;
-  color: #303133;
+  background-color: #4A90D9;
+  border-color: #4A90D9;
+  color: #fff;
 }
 
 :deep(.session-item.active) {
-  background-color: #dcc9b7 !important;
-  color: #303133 !important;
-  border-left: 3px solid #a9a6a2 !important;
+  background-color: #E8F2FA !important;
+  color: #4A90D9 !important;
+  border-left: 3px solid #4A90D9 !important;
 }
 
 :deep(.el-menu-item.is-active) {
-  background-color: #dcc9b7 !important;
-  color: #303133 !important;
-  border-left: 3px solid #a9a6a2 !important;
+  background-color: #E8F2FA !important;
+  color: #4A90D9 !important;
+  border-left: 3px solid #4A90D9 !important;
 }
 .user-bubble .message-content {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);

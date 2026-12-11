@@ -28,6 +28,11 @@
         <el-table-column prop="task_uuid" label="任务 ID" width="100" />
         <el-table-column prop="model_name" label="模型" width="110" />
         <el-table-column prop="device" label="设备" width="80" />
+        <el-table-column label="数据集" width="120">
+          <template #default="{ row }">
+            <span>{{ row.dataset_name || "-" }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="进度" width="180">
           <template #default="{ row }">
             <el-progress
@@ -199,7 +204,7 @@
         <el-table-column prop="class_name" label="类别" width="200" />
         <el-table-column prop="ap50" label="AP@50" width="120">
           <template #default="{ row }">
-            <span :style="{ color: row.ap50 < 0.5 ? '#a9a6a2' : '#dcc9b7' }">
+            <span :style="{ color: row.ap50 < 0.5 ? '#4A90D9' : '#87CEEB' }">
               {{ (row.ap50 * 100).toFixed(1) }}%
             </span>
           </template>
@@ -379,6 +384,59 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item label="训练数据集">
+          <el-select
+            v-model="trainForm.dataset_id"
+            placeholder="选择数据集"
+            @change="onDatasetChange"
+          >
+            <el-option
+              v-for="ds in datasetList"
+              :key="ds.id"
+              :label="ds.name"
+              :value="ds.id"
+            />
+          </el-select>
+        </el-form-item>
+
+        <!-- 数据集预览卡片 -->
+        <el-form-item v-if="datasetPreview" label=" ">
+          <el-card shadow="hover" class="dataset-preview">
+            <div class="preview-row">
+              <span class="preview-label">类别:</span>
+              <span>
+                <el-tag
+                  v-for="cls in datasetPreview.class_names"
+                  :key="cls"
+                  size="small"
+                  style="margin-right: 4px"
+                >
+                  {{ cls }}
+                </el-tag>
+              </span>
+            </div>
+            <div class="preview-row">
+              <span class="preview-label">样本数:</span>
+              <span>
+                训练 {{ datasetPreview.train_count }} |
+                验证 {{ datasetPreview.val_count }} |
+                测试 {{ datasetPreview.test_count }}
+              </span>
+            </div>
+            <div class="preview-row">
+              <span class="preview-label">大小:</span>
+              <span>{{ formatSize(datasetPreview.total_size) }}</span>
+            </div>
+          </el-card>
+        </el-form-item>
+
+        <el-form-item label="输出目录">
+          <el-input
+            v-model="trainForm.output_dir"
+            placeholder="留空则自动生成默认路径"
+          />
+        </el-form-item>
+
         <el-form-item label="基础模型">
           <el-select v-model="trainForm.model_name">
             <el-option label="YOLO11n (Nano, 最快)" value="yolo11n" />
@@ -456,6 +514,7 @@
 
 <script setup>
 import { getActiveScenes } from "@/api/training";
+import { getDataset, listDatasets } from "@/api/dataset";
 import request from "@/utils/request";
 import { Plus, Refresh, UploadFilled } from "@element-plus/icons-vue";
 import * as echarts from "echarts";
@@ -472,6 +531,10 @@ const creating = ref(false);
 // ── 场景列表（动态获取） ──
 const sceneList = ref([]);
 
+// ── 数据集列表（动态获取） ──
+const datasetList = ref([]);
+const datasetPreview = ref(null);
+
 // ── 图表引用 ──
 const lossChartRef = ref(null);
 const mapChartRef = ref(null);
@@ -484,6 +547,8 @@ let pollTimer = null;
 // ── 训练表单 ──
 const trainForm = ref({
   scene_id: 1,
+  dataset_id: null,
+  output_dir: "",
   model_name: "yolo11n",
   epochs: 50,
   batch_size: 8,
@@ -572,6 +637,47 @@ async function fetchScenes() {
   } catch (e) {
     console.error("获取场景列表失败", e);
   }
+}
+
+// ── 获取数据集列表 ──
+async function fetchDatasets() {
+  try {
+    const res = await listDatasets();
+    datasetList.value = Array.isArray(res) ? res : (res.data || []);
+    // 若当前 form 中 dataset_id 未设置或不在列表中，默认选中第一个
+    if (datasetList.value.length > 0) {
+      const exists = datasetList.value.some((d) => d.id === trainForm.value.dataset_id);
+      if (!exists) {
+        trainForm.value.dataset_id = datasetList.value[0].id;
+      }
+    }
+  } catch (e) {
+    console.error("获取数据集列表失败", e);
+  }
+}
+
+// ── 数据集切换时加载预览 ──
+async function onDatasetChange(datasetId) {
+  if (!datasetId) {
+    datasetPreview.value = null;
+    return;
+  }
+  try {
+    const res = await getDataset(datasetId);
+    datasetPreview.value = res;
+  } catch (e) {
+    console.error("获取数据集详情失败", e);
+    datasetPreview.value = null;
+  }
+}
+
+// ── 字节格式化 ──
+function formatSize(bytes) {
+  if (!bytes || bytes === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const k = 1024;
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return (bytes / Math.pow(k, i)).toFixed(1) + " " + units[i];
 }
 
 // ── 获取任务列表 ──
@@ -669,24 +775,24 @@ function updateCharts(metrics) {
           type: "line",
           data: metrics.map((m) => m.box_loss),
           smooth: true,
-          lineStyle: { width: 2, color: "#a9a6a2" },
-          itemStyle: { color: "#a9a6a2" }
+          lineStyle: { width: 2, color: "#4A90D9" },
+          itemStyle: { color: "#4A90D9" }
         },
         {
           name: "Cls Loss",
           type: "line",
           data: metrics.map((m) => m.cls_loss),
           smooth: true,
-          lineStyle: { width: 2, color: "#dcc9b7" },
-          itemStyle: { color: "#dcc9b7" }
+          lineStyle: { width: 2, color: "#87CEEB" },
+          itemStyle: { color: "#87CEEB" }
         },
         {
           name: "DFL Loss",
           type: "line",
           data: metrics.map((m) => m.dfl_loss),
           smooth: true,
-          lineStyle: { width: 2, color: "#a9a6a2" },
-          itemStyle: { color: "#a9a6a2" }
+          lineStyle: { width: 2, color: "#4A90D9" },
+          itemStyle: { color: "#4A90D9" }
         },
       ],
     });
@@ -714,32 +820,32 @@ function updateCharts(metrics) {
           type: "line",
           data: metrics.map((m) => m.map50),
           smooth: true,
-          lineStyle: { width: 2, color: "#a9a6a2" },
-          itemStyle: { color: "#a9a6a2" },
+          lineStyle: { width: 2, color: "#4A90D9" },
+          itemStyle: { color: "#4A90D9" },
         },
         {
           name: "mAP@50-95",
           type: "line",
           data: metrics.map((m) => m.map50_95),
           smooth: true,
-          lineStyle: { width: 2, color: "#dcc9b7" },
-          itemStyle: { color: "#dcc9b7" },
+          lineStyle: { width: 2, color: "#87CEEB" },
+          itemStyle: { color: "#87CEEB" },
         },
         {
           name: "Precision",
           type: "line",
           data: metrics.map((m) => m.precision),
           smooth: true,
-          lineStyle: { width: 2, type: "dashed", color: "#a9a6a2" },
-          itemStyle: { color: "#a9a6a2" },
+          lineStyle: { width: 2, type: "dashed", color: "#4A90D9" },
+          itemStyle: { color: "#4A90D9" },
         },
         {
           name: "Recall",
           type: "line",
           data: metrics.map((m) => m.recall),
           smooth: true,
-          lineStyle: { width: 2, type: "dashed", color: "#dcc9b7" },
-          itemStyle: { color: "#dcc9b7" },
+          lineStyle: { width: 2, type: "dashed", color: "#87CEEB" },
+          itemStyle: { color: "#87CEEB" },
         },
       ],
     });
@@ -767,7 +873,12 @@ function stopPolling() {
 async function createTask() {
   creating.value = true;
   try {
-    const res = await request.post("/training/start", trainForm.value);
+    // 构建请求体：output_dir 为空字符串时传 null
+    const payload = {
+      ...trainForm.value,
+      output_dir: trainForm.value.output_dir || null,
+    };
+    const res = await request.post("/training/start", payload);
     ElMessage.success(`训练任务已创建：${res.task_uuid}`);
     showCreateDialog.value = false;
     await fetchTasks();
@@ -841,22 +952,22 @@ const evalMetricCards = computed(() => {
     {
       label: "Precision",
       value: (o.precision * 100).toFixed(1) + "%",
-      color: o.precision > 0.7 ? "#dcc9b7" : "#a9a6a2",
+      color: o.precision > 0.7 ? "#87CEEB" : "#4A90D9",
     },
     {
       label: "Recall",
       value: (o.recall * 100).toFixed(1) + "%",
-      color: o.recall > 0.7 ? "#dcc9b7" : "#a9a6a2",
+      color: o.recall > 0.7 ? "#87CEEB" : "#4A90D9",
     },
     {
       label: "mAP@50",
       value: (o.map50 * 100).toFixed(1) + "%",
-      color: o.map50 > 0.5 ? "#dcc9b7" : "#a9a6a2",
+      color: o.map50 > 0.5 ? "#87CEEB" : "#4A90D9",
     },
     {
       label: "mAP@50-95",
       value: (o.map50_95 * 100).toFixed(1) + "%",
-      color: o.map50_95 > 0.3 ? "#dcc9b7" : "#a9a6a2",
+      color: o.map50_95 > 0.3 ? "#87CEEB" : "#4A90D9",
     },
   ];
 });
@@ -1035,6 +1146,7 @@ async function runPredict() {
 // ── 生命周期 ──
 onMounted(() => {
   fetchScenes();
+  fetchDatasets();
   fetchTasks();
 });
 
@@ -1087,12 +1199,12 @@ onBeforeUnmount(() => {
 .metric-value {
   font-size: 20px;
   font-weight: 700;
-  color: #303133;
+  color: #2C3E50;
 }
 
 .metric-label {
   font-size: 12px;
-  color: #909399;
+  color: #7F8C8D;
   margin-top: 4px;
 }
 
@@ -1102,7 +1214,7 @@ onBeforeUnmount(() => {
 .eval-card {
   margin-bottom: 20px;
   border-radius: 8px;
-  border: 1px solid #ebeef5;
+  border: 1px solid #E8E0D8;
   transition: box-shadow 0.3s ease;
 }
 
@@ -1122,26 +1234,53 @@ onBeforeUnmount(() => {
 }
 
 :deep(.weak-row) {
-  background-color: #fef0f0 !important;
+  background-color: #FFF0ED !important;
 }
 
 :deep(.weak-row td) {
-  color: #a9a6a2 !important;
+  color: #E55555 !important;
 }
 
 :deep(.el-button--primary) {
-  --el-button-bg-color: #dcc9b7;
-  --el-button-text-color: #333;
-  --el-button-border-color: #dcc9b7;
-  --el-button-hover-bg-color: #a9a6a2;
-  --el-button-hover-border-color: #a9a6a2;
+  --el-button-bg-color: #4A90D9;
+  --el-button-text-color: #fff;
+  --el-button-border-color: #4A90D9;
+  --el-button-hover-bg-color: #3A7BC8;
+  --el-button-hover-border-color: #3A7BC8;
 }
 
 :deep(.el-progress__text) {
-  color: #a9a6a2;
+  color: #4A90D9;
 }
 
 :deep(.el-progress-bar__inner) {
-  background-color: #dcc9b7;
+  background-color: #4A90D9;
+}
+
+.dataset-preview {
+  width: 100%;
+  background: #F8F9FA;
+  border: 1px solid #E8E0D8;
+}
+
+.dataset-preview :deep(.el-card__body) {
+  padding: 12px 16px;
+}
+
+.preview-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.preview-row:last-child {
+  margin-bottom: 0;
+}
+
+.preview-label {
+  color: #909399;
+  min-width: 60px;
+  flex-shrink: 0;
 }
 </style>

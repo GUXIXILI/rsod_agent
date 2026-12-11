@@ -18,7 +18,11 @@ export const useUserStore = defineStore('user', {
       } catch {
         return {}
       }
-    })()
+    })(),
+    /** 角色标识列表 */
+    roles: [],
+    /** 是否超级管理员 */
+    isSuperuser: false
   }),
 
   getters: {
@@ -38,7 +42,25 @@ export const useUserStore = defineStore('user', {
      * 用户头像地址
      * @returns {string}
      */
-    avatar: (state) => state.user.avatar || ''
+    avatar: (state) => state.user.avatar || '',
+
+    /**
+     * 是否管理员（超级管理员或拥有 admin 角色）
+     * @returns {boolean}
+     */
+    isAdmin: (state) => state.isSuperuser || state.roles.includes('admin'),
+
+    /**
+     * 是否超级管理员
+     * @returns {boolean}
+     */
+    isSuperAdmin: (state) => state.isSuperuser,
+
+    /**
+     * 是否会员（拥有 member 角色）
+     * @returns {boolean}
+     */
+    isMember: (state) => state.roles.includes('member'),
   },
 
   actions: {
@@ -55,6 +77,8 @@ export const useUserStore = defineStore('user', {
       this.token = access_token
       this.refreshToken = refresh_token
       this.user = user || {}
+      this.roles = user?.roles || []
+      this.isSuperuser = user?.is_superuser || false
 
       // 持久化到 localStorage
       localStorage.setItem('rsod_token', access_token)
@@ -71,6 +95,8 @@ export const useUserStore = defineStore('user', {
       this.token = ''
       this.refreshToken = ''
       this.user = {}
+      this.roles = []
+      this.isSuperuser = false
 
       // 清除 localStorage
       localStorage.removeItem('rsod_token')
@@ -85,6 +111,8 @@ localStorage.removeItem('rsod_refresh_token')
     async fetchUserInfo() {
       const data = await getUserInfoApi()
       this.user = data
+      this.roles = data.roles || []
+      this.isSuperuser = data.is_superuser || false
       localStorage.setItem('user', JSON.stringify(data))
     }
   }

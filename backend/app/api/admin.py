@@ -9,10 +9,11 @@
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
+from pydantic import BaseModel, Field
 from app.database.session import get_db
-from app.core.deps import get_admin_user
+from app.core.deps import get_admin_user, get_superuser
 from app.core.logger import get_logger
-from app.entity.db_models import User
+from app.entity.db_models import User, UserRole, Role
 from app.entity.schemas import UserStatusRequest, ModelStatusRequest
 from app.services.admin_service import admin_service
 
@@ -53,6 +54,11 @@ def toggle_user_status(
     if user_id == admin.id:
         return {"code": 400, "message": "不能修改自己的状态", "data": None}
 
+    # 不允许修改超级管理员的状态
+    target_user = db.query(User).filter(User.id == user_id).first()
+    if target_user and target_user.username == "admin":
+        return {"code": 400, "message": "不能修改超级管理员的状态", "data": None}
+
     data = admin_service.toggle_user_status(db, user_id, req.is_active)
     return {
         "code": 200,
@@ -71,6 +77,11 @@ def delete_user(
     # 不允许删除自己
     if user_id == admin.id:
         return {"code": 400, "message": "不能删除自己的账号", "data": None}
+
+    # 不允许删除超级管理员
+    target_user = db.query(User).filter(User.id == user_id).first()
+    if target_user and target_user.username == "admin":
+        return {"code": 400, "message": "不能删除超级管理员", "data": None}
 
     data = admin_service.delete_user(db, user_id)
     return {
@@ -126,4 +137,97 @@ def delete_model(
         "code": 200,
         "message": "模型已删除",
         "data": data,
+    }
+
+
+# ────────────────────────────────────────────────
+# 用户角色管理
+# ────────────────────────────────────────────────
+
+class UserRolesRequest(BaseModel):
+    """用户角色分配请求体"""
+    role_names: list[str] = Field(default=[], description="角色标识列表，如 ['admin', 'member']，空数组表示移除所有角色")
+
+
+@router.get("/users/{user_id}/roles")
+def get_user_roles(
+    user_id: int,
+    admin: User = Depends(get_superuser),
+    db: Session = Depends(get_db),
+):
+    """查看用户当前角色列表（仅超级管理员可调用）"""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        return {"code": 404, "message": "用户不存在", "data": None}
+
+    roles = (
+        db.query(Role.name)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .filter(UserRole.user_id == user_id)
+        .all()
+    )
+
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "user_id": user_id,
+            "username": user.username,
+            "is_superuser": user.is_superuser,
+            "roles": [r.name for r in roles],
+        },
+    }
+
+
+@router.put("/users/{user_id}/roles")
+def update_user_roles(
+    user_id: int,
+    req: UserRolesRequest,
+    admin: User = Depends(get_superuser),
+    db: Session = Depends(get_db),
+):
+    """分配用户角色（全量替换，仅超级管理员可调用）
+    
+    不允许超级管理员修改自己的角色
+    """
+    # 不允许修改自己的角色
+    if user_id == admin.id:
+        return {"code": 400, "message": "不能修改自己的角色", "data": None}
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        return {"code": 404, "message": "用户不存在", "data": None}
+
+    # 不允许修改超级管理员的角色
+    if user.username == "admin":
+        return {"code": 400, "message": "不能修改超级管理员的角色", "data": None}
+
+    # 清除旧角色
+    db.query(UserRole).filter(UserRole.user_id == user_id).delete()
+
+    # 添加新角色
+    for role_name in req.role_names:
+        role = db.query(Role).filter(Role.name == role_name).first()
+        if role:
+            user_role = UserRole(user_id=user_id, role_id=role.id)
+            db.add(user_role)
+
+    db.commit()
+
+    # 返回更新后的角色列表
+    roles = (
+        db.query(Role.name)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .filter(UserRole.user_id == user_id)
+        .all()
+    )
+
+    return {
+        "code": 200,
+        "message": "角色分配成功",
+        "data": {
+            "user_id": user_id,
+            "username": user.username,
+            "roles": [r.name for r in roles],
+        },
     }

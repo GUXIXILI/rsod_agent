@@ -118,6 +118,13 @@ class Settings(BaseSettings):
         """将 CORS 配置字符串转为列表"""
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
 
+    # ── SMTP 邮件通知配置（可选，未配置时邮件通知静默跳过）──
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM: str = ""
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

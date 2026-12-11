@@ -1,9 +1,9 @@
 """
-数据库模型定义（共 16 张表）
+数据库模型定义（共 18 张表）
 表结构总览：
-  用户权限：users, roles, permissions, user_roles, role_permissions
+  用户权限：users, user_configs, roles, permissions, user_roles, role_permissions
   检测业务：detection_scenes, detection_tasks, detection_results
-  模型管理：training_tasks, training_metrics, model_versions
+  模型管理：datasets, training_tasks, training_metrics, model_versions
   智能体：  chat_sessions, chat_messages
   系统运维：operation_logs
   认证令牌：refresh_tokens
@@ -35,6 +35,7 @@ class User(Base):
     avatar = Column(String(500), nullable=True, comment="头像 URL")
     is_active = Column(Boolean, default=True, comment="是否启用")
     is_superuser = Column(Boolean, default=False, comment="是否超级管理员")
+    emergency_email = Column(String(100), nullable=True, comment="应急联系邮箱（接收 danger 级别通知）")
     last_login_at = Column(DateTime, nullable=True, comment="最后登录时间")
     created_at = Column(DateTime, default=datetime.now, comment="创建时间")
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间")
@@ -45,6 +46,21 @@ class User(Base):
     training_tasks = relationship("TrainingTask", back_populates="user")
     chat_sessions = relationship("ChatSession", back_populates="user")
     operation_logs = relationship("OperationLog", back_populates="user")
+    user_config = relationship("UserConfig", back_populates="user", uselist=False, cascade="all, delete-orphan")
+
+
+class UserConfig(Base):
+    """用户配置表 — 存储用户个性化设置（如 Agent 模式）"""
+    __tablename__ = "user_configs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False, comment="用户ID")
+    agent_mode = Column(String(20), default="single", nullable=False, comment="Agent模式: single/multi")
+    created_at = Column(DateTime, default=datetime.now, comment="创建时间")
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间")
+
+    # 关联
+    user = relationship("User", back_populates="user_config")
 
 
 class Role(Base):
@@ -228,8 +244,56 @@ class DetectionResult(Base):
 
 
 # ══════════════════════════════════════════════════════════════
-# 三、模型管理
+# 三、模型管理（数据集 + 训练任务 + 训练指标 + 模型版本）
 # ══════════════════════════════════════════════════════════════
+
+class Dataset(Base):
+    """数据集表 — 用户显式注册的可训练数据集
+
+    将原本散落在场景（DetectionScene）上的数据集路径抽象成独立实体，
+    便于用户在 UI 中显式选择数据集并指定训练输出目录。
+    """
+    __tablename__ = "datasets"
+
+    # 主键
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    # ── 基本标识 ────────────────────────────────────────────────
+    # 数据集名称（用户可读，全局唯一），如 "fire_smoke_v1"
+    name = Column(String(100), unique=True, nullable=False, index=True, comment="数据集名称（唯一标识）")
+    # 数据集磁盘根目录绝对路径（含 data.yaml、images/、labels/）
+    file_path = Column(String(500), nullable=False, comment="数据集磁盘根目录绝对路径（含 data.yaml）")
+    # data.yaml 文件绝对路径，YOLO 训练入口配置
+    data_yaml_path = Column(String(500), nullable=False, comment="data.yaml 文件绝对路径")
+
+    # ── 数据集内容元信息 ─────────────────────────────────────────
+    # 类别名列表，如 ["fire","smoke"]
+    class_names = Column(JSON, nullable=False, comment="类别名列表，如 [\"fire\",\"smoke\"]")
+    # 类别数量，等于 len(class_names)
+    num_classes = Column(Integer, nullable=False, comment="类别数量")
+    # 训练集图像数量
+    train_count = Column(Integer, default=0, comment="训练集图像数量")
+    # 验证集图像数量
+    val_count = Column(Integer, default=0, comment="验证集图像数量")
+    # 测试集图像数量
+    test_count = Column(Integer, default=0, comment="测试集图像数量")
+    # 数据集磁盘占用字节数（递归统计）
+    total_size = Column(BigInteger, default=0, comment="数据集磁盘占用字节数")
+    # 数据集描述（用户填写，可空）
+    description = Column(Text, nullable=True, comment="数据集描述")
+
+    # ── 审计信息 ────────────────────────────────────────────────
+    # 创建人（与 users 表外键关联，可空表示系统导入）
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True, comment="创建人")
+    # 创建时间
+    created_at = Column(DateTime, default=datetime.now, comment="创建时间")
+    # 更新时间（每次更新自动刷新）
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间")
+
+    # ── 关联 ─────────────────────────────────────────────────────
+    # 反向关联使用本数据集的所有训练任务（与 TrainingTask.dataset 双向）
+    training_tasks = relationship("TrainingTask", back_populates="dataset")
+
 
 class TrainingTask(Base):
     """模型训练任务表"""
@@ -260,6 +324,12 @@ class TrainingTask(Base):
     dataset_size = Column(Integer, nullable=True, comment="数据集图像数量")
     data_yaml = Column(String(500), nullable=True, comment="data.yaml 路径")
 
+    # ── 数据集与输出目录（Task1 数据库层改造新增） ──────────────
+    # 关联数据集 ID（与 datasets 表外键关联，留空时回退使用 dataset_path/data_yaml 旧逻辑）
+    dataset_id = Column(Integer, ForeignKey("datasets.id"), nullable=True, index=True, comment="关联数据集 ID")
+    # 训练输出目录（用户指定，留空则由训练服务按默认规则生成，如 runs/train/<task_uuid>）
+    output_dir = Column(String(500), nullable=True, comment="训练输出目录（用户指定，留空则用默认规则）")
+
     # 错误信息
     error_message = Column(Text, nullable=True, comment="失败错误信息")
 
@@ -271,6 +341,8 @@ class TrainingTask(Base):
     # 关联
     user = relationship("User", back_populates="training_tasks")
     scene = relationship("DetectionScene", back_populates="training_tasks")
+    # 关联数据集对象（Task1 数据库层改造新增，与 Dataset.training_tasks 双向）
+    dataset = relationship("Dataset", back_populates="training_tasks")
     metrics = relationship("TrainingMetric", back_populates="task", cascade="all, delete-orphan")
     model_versions = relationship("ModelVersion", back_populates="training_task")
 
@@ -367,7 +439,7 @@ class ChatMessage(Base):
     __tablename__ = "chat_messages"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    session_id = Column(Integer, ForeignKey("chat_sessions.id"), nullable=False, index=True, comment="所属会话")
+    session_id = Column(Integer, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True, comment="所属会话")
     role = Column(String(20), nullable=False, comment="消息角色：user/assistant/tool/system")
     content = Column(Text, nullable=False, comment="消息内容")
 
@@ -461,10 +533,18 @@ class FireAlert(Base):
     handled_status = Column(String(20), default="unhandled", comment="处理状态：unhandled/handling/resolved")
     created_at = Column(DateTime, default=datetime.now, comment="创建时间")
     handled_at = Column(DateTime, nullable=True, comment="处理时间")
+    confirmed_by = Column(Integer, ForeignKey("users.id"), nullable=True, comment="确认人ID")
+    confirmed_at = Column(DateTime, nullable=True, comment="确认时间")
+    dismissed_by = Column(Integer, ForeignKey("users.id"), nullable=True, comment="消除人ID")
+    dismissed_at = Column(DateTime, nullable=True, comment="消除时间")
+    dismiss_reason = Column(String(200), nullable=True, comment="消除原因（误报/已处理等）")
+    is_false_alarm = Column(Boolean, default=False, comment="是否为误报")
 
     # 关联
     scene = relationship("DetectionScene", back_populates="fire_alerts")
     task = relationship("DetectionTask")
+    confirmed_user = relationship("User", foreign_keys=[confirmed_by])
+    dismissed_user = relationship("User", foreign_keys=[dismissed_by])
 
 
 # ══════════════════════════════════════════════════════════════

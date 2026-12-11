@@ -75,10 +75,17 @@ services:
       MINIO_SECRET_KEY: minioadmin
       MINIO_BUCKET: fire-detection-images
       MINIO_SECURE: "false"
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-please}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production-please-at-least-32-chars}
       DEBUG: "false"
       LOG_LEVEL: INFO
-      LLM_STUB_MODE: "true"
+      LLM_STUB_MODE: "false"
+      QWEN_API_KEY: acu_uVab4ofw12M0YvXXfA0DmCQ84mUSKCUt
+      QWEN_BASE_URL: https://api.ltzy.top/v1
+      QWEN_MODEL: meta/llama-3.1-70b-instruct
+      USE_LOCAL_LLM: "false"
+      EMBEDDING_API_KEY: acu_uVab4ofw12M0YvXXfA0DmCQ84mUSKCUt
+      EMBEDDING_BASE_URL: https://api.ltzy.top/v1
+      EMBEDDING_MODEL: text-embedding-3-small
       SCHEDULER_ENABLED: "true"
       ALLOWED_ORIGINS: "http://localhost:80,http://localhost:3000,http://localhost:5173"
       FIRE_SMOKE_DEVICE: "cpu"

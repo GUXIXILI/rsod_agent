@@ -11,6 +11,7 @@ import io
 import json
 import os
 import threading
+import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -70,7 +71,7 @@ class DetectionService:
         original_url = None
         # 1. 上传原图到 MinIO（非致命：上传失败不影响检测）
         try:
-            original_url = minio_client.upload_bytes(image_file, object_name, f"image/{ext}")
+            original_url = minio_client.upload_bytes(object_name, image_file, f"image/{ext}")
         except Exception as upload_err:
             logger.warning("MinIO 原图上传失败，跳过存储继续检测: %s", upload_err)
             # 兜底：保存到本地 static/originals/ 目录
@@ -166,7 +167,7 @@ class DetectionService:
             annotated_object_name = f"detection/{user_id}/{datetime.now().strftime('%Y%m%d')}/annotated_{filename}"
             annotated_url = None
             try:
-                annotated_url = minio_client.upload_bytes(annotated_bytes, annotated_object_name, f"image/{ext}")
+                annotated_url = minio_client.upload_bytes(annotated_object_name, annotated_bytes, f"image/{ext}")
             except Exception as upload_err:
                 logger.warning("MinIO 标注图上传失败，跳过存储: %s", upload_err)
                 # 兜底：保存到本地 static/annotated/ 目录
@@ -363,7 +364,8 @@ class DetectionService:
         conf_threshold: float = 0.25,
         iou_threshold: float = 0.45,
         image_size: int = 640,
-        frame_skip: int = 5,
+        frame_skip: int = 1,
+        progress_task_id: Optional[int] = None,
     ) -> DetectionTask:
         """视频检测：逐帧检测，支持跳帧
 
@@ -377,17 +379,32 @@ class DetectionService:
             ext = filename.rsplit(".", 1)[-1] if "." in filename else "mp4"
             object_name = f"detection/{user_id}/{datetime.now().strftime('%Y%m%d')}/{filename}"
             # 上传视频到 MinIO
-            video_url = minio_client.upload_bytes(video_bytes, object_name, f"video/{ext}")
+            video_url = minio_client.upload_bytes(object_name, video_bytes, f"video/{ext}")
 
             # 加载模型
             model = self._load_model(own_db, scene_id)
 
-            # 读取视频
-            temp_path = Path(settings.TRAIN_OUTPUT_DIR) / "temp" / f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{filename}"
-            temp_path.parent.mkdir(parents=True, exist_ok=True)
+            # CPU 模式自动降画质：无 GPU 且 image_size > 320 时限制为 320，
+            # 减少 CPU 推理开销，避免逐帧检测时耗时过长。
+            device_setting = getattr(settings, "DEVICE", getattr(settings, "FIRE_SMOKE_DEVICE", "0"))
+            is_cpu = (str(device_setting).lower() == "cpu" or not torch.cuda.is_available())
+            if is_cpu and image_size > 320:
+                logger.info("CPU 模式检测到 image_size=%d，自动降级为 320 以提升推理速度", image_size)
+                image_size = 320
+
+            # 记录视频检测整体 wall-clock 耗时起点（毫秒级）
+            video_detect_start = datetime.now()
+
+            # 读取视频：使用纯 ASCII 临时文件名，避免 Windows 下 OpenCV H.264 编码器
+            # 无法向含中文路径的文件写入导致输出视频大小为 0 的问题。
+            # 原始 filename 仍用于 MinIO 对象名与数据库 file_name 字段。
+            ext = filename.rsplit(".", 1)[-1] if "." in filename else "mp4"
+            temp_dir = Path(settings.TRAIN_OUTPUT_DIR) / "temp"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            temp_path = temp_dir / f"{uuid.uuid4().hex}.{ext}"
             temp_path.write_bytes(video_bytes)
 
-            output_path = temp_path.parent / f"output_{filename}"
+            output_path = temp_dir / f"{uuid.uuid4().hex}.mp4"
             output_url = None
 
             # 先创建任务记录（status=processing），以便 Redis 进度追踪可使用 task.id
@@ -399,11 +416,22 @@ class DetectionService:
                 original_url=video_url,
                 annotated_url=None,
                 status="processing",
+                progress=0,
                 detected_at=datetime.now(),
             )
             own_db.add(task)
             own_db.commit()
             own_db.refresh(task)
+
+            # 进度追踪关联：当外部传入 progress_task_id 时，使用它作为进度键
+            owner_task_id = progress_task_id or task.id
+            if owner_task_id != task.id:
+                owner_task = own_db.query(DetectionTask).filter(
+                    DetectionTask.id == owner_task_id
+                ).first()
+                if owner_task is not None:
+                    owner_task.progress = 0
+                    own_db.commit()
 
             fps = 0.0
             total_frames = 0
@@ -411,8 +439,9 @@ class DetectionService:
             height = 0
             fire_frames: List[int] = []
             smoke_frames: List[int] = []
-            total_fire_count = 0
-            total_smoke_count = 0
+            max_fire_in_frame = 0    # 单帧最大同时存在火焰目标数
+            max_smoke_in_frame = 0   # 单帧最大同时存在烟雾目标数
+            last_persisted_progress = -1  # 数据库进度持久化阈值追踪
 
             try:
                 cap = cv2.VideoCapture(str(temp_path))
@@ -429,16 +458,20 @@ class DetectionService:
                         db=settings.REDIS_DB, decode_responses=True,
                     )
                     redis_client.set(
-                        f"video:progress:{task.id}",
+                        f"video:progress:{owner_task_id}",
                         json.dumps({"progress": 0, "current_frame": 0, "total_frames": total_frames}),
                         ex=3600,
                     )
                 except Exception:
                     redis_client = None
 
-                # 创建输出视频
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                # 创建输出视频：优先使用 H.264(avc1)，若当前环境不支持则回退到 mp4v
+                fourcc = cv2.VideoWriter_fourcc(*"avc1")
                 out = cv2.VideoWriter(str(output_path), fourcc, fps / max(frame_skip, 1), (width, height))
+                if not out.isOpened():
+                    logger.warning("avc1 编码器初始化失败，回退到 mp4v: output_path=%s", output_path)
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    out = cv2.VideoWriter(str(output_path), fourcc, fps / max(frame_skip, 1), (width, height))
 
                 frame_idx = 0
                 while True:
@@ -455,23 +488,32 @@ class DetectionService:
                     annotated_frame = results[0].plot()
                     out.write(annotated_frame)
 
+                    frame_fire_count = 0
+                    frame_smoke_count = 0
                     for box in results[0].boxes:
                         cls_name = model.names[int(box.cls[0])]
                         if cls_name == "fire":
-                            fire_frames.append(frame_idx)
-                            total_fire_count += 1
+                            frame_fire_count += 1
                         elif cls_name == "smoke":
-                            smoke_frames.append(frame_idx)
-                            total_smoke_count += 1
+                            frame_smoke_count += 1
+                    # 记录出现过 fire/smoke 的帧索引（去重），用于后续面积占比计算
+                    if frame_fire_count > 0:
+                        fire_frames.append(frame_idx)
+                    if frame_smoke_count > 0:
+                        smoke_frames.append(frame_idx)
+                    # 统计口径：取单帧最大同时存在目标数
+                    max_fire_in_frame = max(max_fire_in_frame, frame_fire_count)
+                    max_smoke_in_frame = max(max_smoke_in_frame, frame_smoke_count)
 
                     # 更新 Redis 进度
+                    current_frame = frame_idx
+                    progress = int((current_frame / max(total_frames, 1)) * 100)
                     if redis_client:
-                        current_frame = frame_idx
                         try:
                             redis_client.set(
-                                f"video:progress:{task.id}",
+                                f"video:progress:{owner_task_id}",
                                 json.dumps({
-                                    "progress": int((current_frame / total_frames) * 100),
+                                    "progress": progress,
                                     "current_frame": current_frame,
                                     "total_frames": total_frames,
                                 }),
@@ -480,13 +522,29 @@ class DetectionService:
                         except Exception:
                             pass
 
+                    # 每 5% 增量持久化进度到数据库（Redis 缺失或进程重启后可从 DB 回退）
+                    if progress >= last_persisted_progress + 5:
+                        task.progress = progress
+                        if owner_task_id != task.id:
+                            owner_task = own_db.query(DetectionTask).filter(
+                                DetectionTask.id == owner_task_id
+                            ).first()
+                            if owner_task is not None:
+                                owner_task.progress = progress
+                        own_db.commit()
+                        last_persisted_progress = progress
+
                 cap.release()
                 out.release()
+
+                # 校验标注视频确实已生成，避免空文件被后续包装成“找不到视频文件”
+                if not output_path.exists() or output_path.stat().st_size == 0:
+                    raise RuntimeError("标注视频生成失败（输出文件为空或不存在）")
 
                 # 上传输出视频
                 output_bytes = output_path.read_bytes()
                 output_object_name = f"detection/{user_id}/{datetime.now().strftime('%Y%m%d')}/output_{filename}"
-                output_url = minio_client.upload_bytes(output_bytes, output_object_name, f"video/{ext}")
+                output_url = minio_client.upload_bytes(output_object_name, output_bytes, f"video/{ext}")
             finally:
                 if 'cap' in locals():
                     cap.release()
@@ -497,11 +555,11 @@ class DetectionService:
                 if output_path.exists():
                     os.remove(str(output_path))
 
-            # 火情等级判定
+            # 火情等级判定（基于单帧最大同时存在目标数）
             from app.services.fire_level_service import fire_level_service
             fire_level_result = fire_level_service.judge(
-                fire_count=total_fire_count,
-                smoke_count=total_smoke_count,
+                fire_count=max_fire_in_frame,
+                smoke_count=max_smoke_in_frame,
                 fire_area=len(fire_frames) / max(total_frames, 1),
                 smoke_area=len(smoke_frames) / max(total_frames, 1),
             )
@@ -509,6 +567,7 @@ class DetectionService:
             # 更新任务为已完成状态
             task.annotated_url = output_url
             task.status = "completed"
+            task.progress = 100
             task.image_width = width
             task.image_height = height
             task.video_duration = total_frames / fps if fps > 0 else 0
@@ -516,15 +575,26 @@ class DetectionService:
             task.risk_level = fire_level_result["fire_level"]
             task.fire_area = fire_level_result["fire_area"]
             task.smoke_area = fire_level_result["smoke_area"]
-            task.fire_object_count = total_fire_count
-            task.smoke_object_count = total_smoke_count
+            task.fire_object_count = max_fire_in_frame
+            task.smoke_object_count = max_smoke_in_frame
+            task.total_inference_time = (
+                datetime.now() - video_detect_start
+            ).total_seconds() * 1000
+            task.completed_at = datetime.now()
+            # 同步 owner_task 的进度为 100
+            if owner_task_id != task.id:
+                owner_task = own_db.query(DetectionTask).filter(
+                    DetectionTask.id == owner_task_id
+                ).first()
+                if owner_task is not None:
+                    owner_task.progress = 100
             own_db.commit()
             own_db.refresh(task)
 
             # 清理 Redis 进度 key
             if redis_client:
                 try:
-                    redis_client.delete(f"video:progress:{task.id}")
+                    redis_client.delete(f"video:progress:{owner_task_id}")
                 except Exception:
                     pass
 
@@ -537,6 +607,32 @@ class DetectionService:
                 task.id, total_frames, len(fire_frames), len(smoke_frames),
             )
             return task
+        except Exception as error:
+            # 视频检测失败：将 task 和 owner_task 状态置为 failed，写入错误信息
+            if "task" in locals():
+                try:
+                    task.status = "failed"
+                    task.error_message = str(error)
+                    task.completed_at = datetime.now()
+                    if "owner_task_id" in locals() and owner_task_id != task.id:
+                        owner_task = own_db.query(DetectionTask).filter(
+                            DetectionTask.id == owner_task_id
+                        ).first()
+                        if owner_task is not None:
+                            owner_task.status = "failed"
+                            owner_task.error_message = str(error)
+                            owner_task.completed_at = datetime.now()
+                    own_db.commit()
+                except Exception:
+                    own_db.rollback()
+                    logger.exception("视频检测失败状态写入失败")
+            # 清理 Redis 进度 key，避免脏数据残留
+            if "redis_client" in locals() and redis_client:
+                try:
+                    redis_client.delete(f"video:progress:{owner_task_id}")
+                except Exception:
+                    pass
+            raise
         finally:
             own_db.close()
 
@@ -741,6 +837,7 @@ class DetectionService:
             "annotated_frame": annotated_b64,
             "detections": detections,
             "total_objects": len(detections),
+            "object_count": len(detections),
             "fire_level": fire_level_result["fire_level"],
             "fire_count": fire_count,
             "smoke_count": smoke_count,

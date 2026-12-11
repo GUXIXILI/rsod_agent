@@ -11,6 +11,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from app.core.logger import get_logger
+from app.services.notification_service import notification_service
 
 logger = get_logger(__name__)
 
@@ -64,7 +65,7 @@ class AlertService:
         )
 
         # 推送预警（占位）
-        self._dispatch_alert(alert)
+        self._dispatch_alert(alert, db)
         db.commit()
         db.refresh(alert)
 
@@ -91,7 +92,7 @@ class AlertService:
         }
         return suggestions.get(fire_level, "")
 
-    def _dispatch_alert(self, alert):
+    def _dispatch_alert(self, alert, db):
         """分发预警并更新推送状态"""
         logger.info(
             "火灾预警分发: alert_id=%s, channels=%s",
@@ -100,6 +101,9 @@ class AlertService:
         )
         alert.push_status = "dispatched"
         alert.pushed_at = datetime.now(timezone.utc)
+
+        # 多渠道通知分发
+        notification_service.dispatch_alert(alert, db)
 
     def get_alerts(
         self,

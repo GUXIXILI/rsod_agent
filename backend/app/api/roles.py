@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
+from app.core.deps import get_superuser
 from app.database.session import get_db
 from app.entity.db_models import UserRole, Role as RoleModel
 from app.entity.schemas import RoleCreate, RoleResponse, PermissionResponse
@@ -49,7 +50,7 @@ def get_roles(
 @router.post("/roles", status_code=status.HTTP_201_CREATED)
 def create_role(
     role_data: RoleCreate,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_superuser),
     db: Session = Depends(get_db),
 ):
     """创建新角色"""
@@ -80,7 +81,7 @@ def create_role(
 def update_role(
     role_id: int,
     role_data: RoleUpdate,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_superuser),
     db: Session = Depends(get_db),
 ):
     """更新角色信息"""
@@ -99,7 +100,7 @@ def update_role(
 @router.delete("/roles/{role_id}")
 def delete_role(
     role_id: int,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_superuser),
     db: Session = Depends(get_db),
 ):
     """删除角色（系统内置角色不可删除）"""

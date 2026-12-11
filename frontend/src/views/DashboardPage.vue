@@ -2,7 +2,7 @@
   <div class="dashboard-page">
     <!-- ── 页面标题 ── -->
     <div class="page-header">
-      <h2>数据看板</h2>
+      <h2>{{ dashboardTitle }}</h2>
     </div>
 
     <!-- ==================== 总览统计卡片 ==================== -->
@@ -149,7 +149,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   VideoCamera,
@@ -163,6 +163,17 @@ import {
   CaretBottom
 } from '@element-plus/icons-vue'
 import { getOverview, getFireLevelDistribution, getTrend, getSceneDistribution, getTypeDistribution } from '@/api/stats'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
+
+// 根据角色判断看板类型
+const dashboardTitle = computed(() => {
+  if (userStore.isSuperAdmin || userStore.isAdmin) {
+    return '数据看板'
+  }
+  return '个人数据看板'
+})
 import * as echarts from 'echarts'
 
 // ---- 响应式数据 ----
@@ -215,7 +226,12 @@ async function fetchOverview() {
     const res = await getOverview()
     overview.value = res.data || {}
   } catch (e) {
-    ElMessage.error('获取总览数据失败')
+    // 会员无权查看全体数据，不显示错误提示，仅展示空状态
+    if (e?.response?.status === 403) {
+      overview.value = {}
+    } else {
+      ElMessage.error('获取总览数据失败')
+    }
   }
 }
 
@@ -350,10 +366,10 @@ function renderLineChart(data) {
       smooth: true,
       symbol: 'circle',
       symbolSize: 8,
-      lineStyle: { color: '#e74c3c', width: 2.5 },
-      itemStyle: { color: '#e74c3c' },
-      areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(231, 76, 60, 0.3)' }, { offset: 1, color: 'rgba(231, 76, 60, 0.02)' }]) },
-      markLine: { silent: true, data: [{ type: 'average', name: '平均值' }], lineStyle: { color: '#e6a23c', type: 'dashed' } }
+      lineStyle: { color: '#4A90D9', width: 2.5 },
+      itemStyle: { color: '#4A90D9' },
+      areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(74, 144, 217, 0.3)' }, { offset: 1, color: 'rgba(74, 144, 217, 0.02)' }]) },
+      markLine: { silent: true, data: [{ type: 'average', name: '平均值' }], lineStyle: { color: '#F0A030', type: 'dashed' } }
     }]
   })
 }
@@ -371,7 +387,7 @@ function renderBarChart(data) {
       type: 'bar',
       data: values,
       barWidth: '40%',
-      itemStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: '#FF6B35' }, { offset: 1, color: '#FF8F5E' }]), borderRadius: [4, 4, 0, 0] },
+      itemStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: '#4A90D9' }, { offset: 1, color: '#87CEEB' }]), borderRadius: [4, 4, 0, 0] },
       label: { show: true, position: 'top', color: '#333', fontSize: 12 }
     }]
   })
@@ -407,22 +423,22 @@ function handleResize() {
 .stat-card:hover { transform: translateY(-3px); }
 .stat-card__inner { display: flex; align-items: center; gap: 16px; }
 .stat-card__icon { width: 56px; height: 56px; border-radius: 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.stat-total .stat-card__icon { background: rgba(64, 158, 255, 0.12); color: #409eff; }
-.stat-fire .stat-card__icon { background: rgba(230, 126, 34, 0.12); color: #e67e22; }
-.stat-smoke .stat-card__icon { background: rgba(127, 140, 141, 0.12); color: #7f8c8d; }
-.stat-warning .stat-card__icon { background: rgba(231, 76, 60, 0.12); color: #e74c3c; }
+.stat-total .stat-card__icon { background: rgba(74, 144, 217, 0.12); color: #4A90D9; }
+.stat-fire .stat-card__icon { background: rgba(126, 200, 80, 0.12); color: #7EC850; }
+.stat-smoke .stat-card__icon { background: rgba(127, 140, 141, 0.12); color: #7F8C8D; }
+.stat-warning .stat-card__icon { background: rgba(240, 160, 48, 0.12); color: #F0A030; }
 .stat-card__content { flex: 1; min-width: 0; }
-.stat-card__value { font-size: 28px; font-weight: 700; line-height: 1.2; color: #303133; }
-.stat-card__title { font-size: 13px; color: #909399; margin-top: 4px; }
-.stat-total .stat-card__value { color: #409eff; }
-.stat-fire .stat-card__value { color: #e67e22; }
-.stat-smoke .stat-card__value { color: #7f8c8d; }
-.stat-warning .stat-card__value { color: #e74c3c; }
+.stat-card__value { font-size: 28px; font-weight: 700; line-height: 1.2; color: #2C3E50; }
+.stat-card__title { font-size: 13px; color: #7F8C8D; margin-top: 4px; }
+.stat-total .stat-card__value { color: #4A90D9; }
+.stat-fire .stat-card__value { color: #7EC850; }
+.stat-smoke .stat-card__value { color: #7F8C8D; }
+.stat-warning .stat-card__value { color: #F0A030; }
 
 .stat-card__growth { margin-top: 6px; font-size: 13px; display: flex; align-items: center; gap: 6px; }
-.growth-up { color: #67c23a; }
-.growth-down { color: #f56c6c; }
-.growth-label { color: #909399; font-size: 12px; }
+.growth-up { color: #7EC850; }
+.growth-down { color: #E55555; }
+.growth-label { color: #7F8C8D; font-size: 12px; }
 
 .chart-card { height: 100%; }
 .chart-card__header { display: flex; align-items: center; justify-content: space-between; }

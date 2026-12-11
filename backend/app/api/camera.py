@@ -15,8 +15,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from app.config.settings import settings
 from app.core.logger import get_logger
 from app.database.session import SessionLocal
-from app.entity.db_models import FireAlert
+from app.entity.db_models import DetectionTask, FireAlert
 from app.services.detection_service import detection_service
+from app.services.fire_smoke_detection_service import Detection, video_confirmation_registry
 
 logger = get_logger(__name__)
 
@@ -24,6 +25,10 @@ router = APIRouter(tags=["camera"])
 
 # 模块级连接计数器
 _active_connections = 0
+# 全局 WebSocket 连接集合，用于预警广播
+_active_connections_set: set = set()
+# 心跳间隔（秒），用于 WebSocket 保活，防止代理/防火墙断开空闲连接
+_HEARTBEAT_INTERVAL_SECONDS = 20.0
 
 
 @router.websocket("/api/detection/camera")
@@ -45,6 +50,7 @@ async def camera_websocket(websocket: WebSocket):
 
     await websocket.accept()
     _active_connections += 1
+    _active_connections_set.add(websocket)
     logger.info("WebSocket 摄像头连接已建立: active=%d", _active_connections)
 
     # 检测参数默认值（等待 config 消息更新）
@@ -53,17 +59,40 @@ async def camera_websocket(websocket: WebSocket):
     iou = 0.45
     image_size = 640
     scene_id = 1
+    camera_task_id = None
     warmed_up = False
+
+    # 连续帧确认阈值（默认 medium 灵敏度：fire 需连续 3 帧，smoke 需连续 2 帧）
+    required_frames = {"fire": 3, "smoke": 2}
 
     # FPS 计算
     fps_counter = 0
     fps_start = time.time()
     fps = 0.0
 
+    # 心跳保活：记录最后一次 pong 时间，用于心跳任务判断客户端是否存活
+    last_pong_at = time.monotonic()
+    heartbeat_task: asyncio.Task | None = None
+
+    async def send_heartbeats() -> None:
+        """定期发送 ping 保持 WebSocket 连接活跃，防止代理/防火墙断开空闲连接。
+        
+        注意：本函数仅负责保活，不做空闲超时检测。
+        空闲超时由外层的 asyncio.wait_for 负责。
+        """
+        while True:
+            await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
+            try:
+                await websocket.send_json({"type": "ping", "timestamp": int(time.time() * 1000)})
+            except Exception:
+                return  # 连接已断开，退出心跳任务
+
     # 火情预警状态跟踪（避免每一帧都写入）
     last_fire_level = "safe"
 
     try:
+        # 启动心跳保活任务
+        heartbeat_task = asyncio.create_task(send_heartbeats())
         while True:
             # ── Idle 超时：60 秒无帧自动断开 ─────────────────────────────────
             try:
@@ -85,6 +114,11 @@ async def camera_websocket(websocket: WebSocket):
 
             msg_type = msg.get("type", "")
 
+            # ── Pong 消息：客户端回复心跳，更新存活时间戳 ─────────────────
+            if msg_type == "pong":
+                last_pong_at = time.monotonic()
+                continue
+
             # ── Config 消息：配置检测参数 + 模型预热 ──────────────────────────
             if msg_type == "config":
                 mode = msg.get("mode", "cpu")
@@ -92,6 +126,46 @@ async def camera_websocket(websocket: WebSocket):
                 iou = float(msg.get("iou", 0.45))
                 image_size = int(msg.get("image_size", 640))
                 scene_id = int(msg.get("scene_id", 1))
+
+                # 解析 user_id（前端传入当前登录用户 ID）
+                user_id = int(msg.get("user_id", 1))  # 默认使用 admin(id=1) 兜底
+
+                # 创建摄像头实时检测任务（仅首次 config 时创建，避免重复创建）
+                if camera_task_id is None:
+                    try:
+                        db = SessionLocal()
+                        task = DetectionTask(
+                            user_id=user_id,
+                            scene_id=scene_id,
+                            task_type="camera",
+                            status="processing",
+                            conf_threshold=conf,
+                            iou_threshold=iou,
+                            image_size=image_size,
+                        )
+                        db.add(task)
+                        db.commit()
+                        db.refresh(task)
+                        camera_task_id = task.id
+                        logger.info(
+                            "摄像头检测任务已创建: task_id=%s, user_id=%s, scene_id=%s",
+                            camera_task_id, user_id, scene_id,
+                        )
+                    except Exception as e:
+                        logger.error("创建摄像头检测任务失败: %s", e)
+                        db.rollback()
+                        camera_task_id = 0  # 兜底，但此时预警写入仍会失败
+                    finally:
+                        db.close()
+
+                # 根据灵敏度设置连续帧确认阈值
+                sensitivity = msg.get("sensitivity", "medium")
+                if sensitivity == "high":
+                    required_frames = {"fire": 1, "smoke": 1}
+                elif sensitivity == "low":
+                    required_frames = {"fire": 5, "smoke": 4}
+                else:
+                    required_frames = {"fire": 3, "smoke": 2}
 
                 # GPU / CPU 设备映射
                 if mode == "gpu":
@@ -153,6 +227,50 @@ async def camera_websocket(websocket: WebSocket):
 
                 inference_ms = int((time.time() - t0) * 1000)
 
+                # ── 连续帧确认：避免单帧误报触发预警 ─────────────────────────
+                # 将检测结果转换为 Detection 对象列表
+                detections = []
+                for det in result.get("detections", []):
+                    cls_name = det.get("class", "")
+                    # 从 EXPECTED_CLASSES 映射 class_id: fire=0, smoke=1
+                    cls_id = 0 if cls_name == "fire" else 1
+                    detections.append(Detection(
+                        class_id=cls_id,
+                        class_name=cls_name,
+                        confidence=float(det.get("confidence", 0)),
+                        bbox=det.get("bbox", [0, 0, 0, 0]),
+                    ))
+
+                # 通过连续帧确认注册表更新状态
+                stream_id = f"camera_{id(websocket)}"
+                confirmation_states = video_confirmation_registry.update(
+                    stream_id, detections, required_frames,
+                )
+
+                # 检查是否有类别被确认
+                fire_confirmed = confirmation_states.get("fire")
+                smoke_confirmed = confirmation_states.get("smoke")
+                fire_state = fire_confirmed.confirmed if fire_confirmed else False
+                smoke_state = smoke_confirmed.confirmed if smoke_confirmed else False
+
+                # 如果火焰和烟雾都未达到连续帧阈值，将火情等级降级为 safe
+                if not fire_state and not smoke_state:
+                    result["fire_level"] = "safe"
+
+                # 附带连续帧确认信息
+                result["confirmation"] = {
+                    "fire": {
+                        "consecutive_frames": fire_confirmed.consecutive_frames if fire_confirmed else 0,
+                        "required_frames": fire_confirmed.required_frames if fire_confirmed else 3,
+                        "confirmed": fire_state,
+                    },
+                    "smoke": {
+                        "consecutive_frames": smoke_confirmed.consecutive_frames if smoke_confirmed else 0,
+                        "required_frames": smoke_confirmed.required_frames if smoke_confirmed else 2,
+                        "confirmed": smoke_state,
+                    },
+                }
+
                 # FPS 计算
                 fps_counter += 1
                 elapsed = time.time() - fps_start
@@ -171,31 +289,58 @@ async def camera_websocket(websocket: WebSocket):
                 fire_level = result.get("fire_level", "")
                 if fire_level != last_fire_level and fire_level in ("notice", "warning", "danger"):
                     last_fire_level = fire_level
-                    db = SessionLocal()
-                    try:
-                        alert = FireAlert(
-                            task_id=0,  # 摄像头检测无固定 task_id
-                            scene_id=scene_id,
-                            fire_level=fire_level,
-                            content=f"摄像头实时检测到火情：{fire_level}",
-                            suggestion=f"检测到{fire_level}级别火情，请立即确认现场情况",
-                            channels=["websocket"],
-                            push_status="dispatched",
-                        )
-                        db.add(alert)
-                        db.commit()
-                        # 将预警信息附加到 result 中回传给前端
-                        result["alert"] = {
-                            "fire_level": fire_level,
-                            "content": alert.content,
-                            "suggestion": alert.suggestion,
-                        }
-                        logger.info("火情预警已写入: fire_level=%s, scene_id=%s", fire_level, scene_id)
-                    except Exception as e:
-                        db.rollback()
-                        logger.error("写入火情预警失败: %s", e)
-                    finally:
-                        db.close()
+                    if not camera_task_id:
+                        logger.warning("摄像头任务未创建，跳过预警写入")
+                    else:
+                        db = SessionLocal()
+                        try:
+                            alert = FireAlert(
+                                task_id=camera_task_id or 0,  # 摄像头实时检测任务 ID
+                                scene_id=scene_id,
+                                fire_level=fire_level,
+                                content=f"摄像头实时检测到火情：{fire_level}",
+                                suggestion=f"检测到{fire_level}级别火情，请立即确认现场情况",
+                                channels=["websocket"],
+                                push_status="dispatched",
+                            )
+                            db.add(alert)
+                            db.commit()
+                            # 将预警信息附加到 result 中回传给前端
+                            result["alert"] = {
+                                "alert_id": alert.id,
+                                "fire_level": fire_level,
+                                "content": alert.content,
+                                "suggestion": alert.suggestion,
+                                "scene_id": alert.scene_id,
+                            }
+                            logger.info("火情预警已写入: fire_level=%s, scene_id=%s", fire_level, scene_id)
+
+                            # 广播预警给所有在线连接
+                            alert_msg = {
+                                "type": "alert",
+                                "data": {
+                                    "alert_id": alert.id,
+                                    "fire_level": fire_level,
+                                    "content": alert.content,
+                                    "suggestion": alert.suggestion,
+                                    "scene_id": alert.scene_id,
+                                    "created_at": alert.created_at.isoformat() if alert.created_at else None,
+                                },
+                            }
+                            disconnected: set = set()
+                            for conn in _active_connections_set:
+                                if conn is not websocket:
+                                    try:
+                                        await conn.send_json(alert_msg)
+                                    except Exception:
+                                        disconnected.add(conn)
+                            for conn in disconnected:
+                                _active_connections_set.discard(conn)
+                        except Exception as e:
+                            db.rollback()
+                            logger.error("写入火情预警失败: %s", e)
+                        finally:
+                            db.close()
 
             else:
                 await websocket.send_json({
@@ -212,10 +357,39 @@ async def camera_websocket(websocket: WebSocket):
         except Exception:
             pass
     finally:
-        _active_connections -= 1
+        # 取消心跳保活任务
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+        _active_connections = max(0, _active_connections - 1)
+        _active_connections_set.discard(websocket)
         logger.info(
             "WebSocket 摄像头连接已关闭: active=%d", _active_connections
         )
+
+        # 将摄像头检测任务标记为已完成
+        if camera_task_id:
+            try:
+                db = SessionLocal()
+                task = db.query(DetectionTask).filter(DetectionTask.id == camera_task_id).first()
+                if task:
+                    task.status = "completed"
+                    db.commit()
+                    logger.info("摄像头检测任务已标记完成: task_id=%s", camera_task_id)
+            except Exception as e:
+                logger.error("更新摄像头检测任务状态失败: %s", e)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
 
 def cv2_imencode(frame: np.ndarray) -> tuple:

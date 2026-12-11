@@ -31,6 +31,7 @@ from app.entity.schemas import (
     ResetPasswordRequest,
 )
 from app.services.user_service import user_service
+from app.entity.db_models import UserRole, Role
 
 logger = get_logger(__name__)
 
@@ -113,6 +114,19 @@ async def login(request: UserLogin, db: Session = Depends(get_db)):
     # 登录成功，清除失败计数
     clear_login_attempts(request.username)
 
+    # 登录时补全缺失角色
+    try:
+        existing_roles = db.query(UserRole).filter(UserRole.user_id == user.id).all()
+        if not existing_roles:
+            user_role = db.query(Role).filter(Role.name == "user").first()
+            if user_role:
+                user_role_assoc = UserRole(user_id=user.id, role_id=user_role.id)
+                db.add(user_role_assoc)
+                db.commit()
+                logger.info(f"用户 {user.username} 登录时已补全 user 角色")
+    except Exception:
+        logger.warning(f"用户 {user.username} 登录时补全角色失败，不影响登录")
+
     # 更新最后登录时间
     user.last_login_at = datetime.now(timezone.utc)
     db.commit()
@@ -132,6 +146,7 @@ async def login(request: UserLogin, db: Session = Depends(get_db)):
             "email": user.email,
             "avatar": user.avatar,
             "roles": roles,
+            "is_superuser": user.is_superuser,
         },
     }
 

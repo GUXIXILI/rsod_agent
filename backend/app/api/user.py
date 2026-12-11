@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import get_current_user
 from app.database.session import get_db
-from app.entity.db_models import User, Role, UserRole
+from app.entity.db_models import User, Role, UserRole, UserConfig
 from app.services.user_service import user_service
 from typing import Optional
 
@@ -29,6 +29,11 @@ class ProfileUpdateRequest(BaseModel):
     nickname: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
+    emergency_email: Optional[str] = None
+
+
+class ConfigUpdateRequest(BaseModel):
+    agent_mode: str  # "single" 或 "multi"
 
 
 @router.get("/list")
@@ -90,6 +95,7 @@ def get_profile(
             "id": user.id, "username": user.username, "nickname": user.nickname,
             "email": user.email,
             "phone": getattr(user, "phone", None), "avatar": getattr(user, "avatar", None),
+            "emergency_email": getattr(user, "emergency_email", None),
             "is_active": user.is_active, "roles": roles,
             "created_at": user.created_at,
         },
@@ -132,6 +138,9 @@ def update_profile(
                 raise HTTPException(status_code=400, detail="该邮箱已被其他用户使用")
         user.email = request.email
 
+    if request.emergency_email is not None:
+        user.emergency_email = request.emergency_email
+
     db.commit()
     db.refresh(user)
 
@@ -145,5 +154,53 @@ def update_profile(
             "avatar": getattr(user, "avatar", None),
             "is_active": user.is_active, "roles": roles,
             "created_at": user.created_at,
+        },
+    }
+
+
+@router.get("/config")
+def get_user_config(
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """获取当前用户的 Agent 模式配置，不存在时自动创建默认值（single）"""
+    config = db.query(UserConfig).filter(UserConfig.user_id == current_user.id).first()
+    if not config:
+        config = UserConfig(user_id=current_user.id, agent_mode="single")
+        db.add(config)
+        db.commit()
+        db.refresh(config)
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "agent_mode": config.agent_mode,
+        },
+    }
+
+
+@router.put("/config")
+def update_user_config(
+    request: ConfigUpdateRequest,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """更新当前用户的 Agent 模式配置（仅接受 single 或 multi）"""
+    if request.agent_mode not in ("single", "multi"):
+        raise HTTPException(status_code=400, detail="agent_mode 必须为 single 或 multi")
+
+    config = db.query(UserConfig).filter(UserConfig.user_id == current_user.id).first()
+    if not config:
+        config = UserConfig(user_id=current_user.id, agent_mode=request.agent_mode)
+        db.add(config)
+    else:
+        config.agent_mode = request.agent_mode
+    db.commit()
+    db.refresh(config)
+    return {
+        "code": 200,
+        "message": "Agent 模式已切换",
+        "data": {
+            "agent_mode": config.agent_mode,
         },
     }

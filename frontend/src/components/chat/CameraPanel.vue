@@ -292,7 +292,7 @@ onBeforeUnmount(() => {
 <style lang="scss" scoped>
 .camera-panel {
   background: #fff;
-  border: 1px solid #e4e7ed;
+  border: 1px solid #E8E0D8;
   border-radius: 8px;
   overflow: hidden;
   margin: 0 16px 0 16px;
@@ -304,8 +304,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 12px;
   padding: 8px 12px;
-  background: #f5f7fa;
-  border-bottom: 1px solid #e4e7ed;
+  background: linear-gradient(135deg, #4A90D9, #87CEEB);
+  border-bottom: 1px solid #E8E0D8;
 }
 
 .panel-title {
@@ -314,21 +314,21 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
-  color: #303133;
+  color: #fff;
 }
 
 .panel-stats {
   display: flex;
   gap: 12px;
   font-size: 12px;
-  color: #909399;
+  color: rgba(255, 255, 255, 0.85);
   flex: 1;
 
   .stat {
     white-space: nowrap;
 
     &.alert {
-      color: #e6a23c;
+      color: #F0A030;
       font-weight: 600;
     }
   }
@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  color: #909399;
+  color: #7F8C8D;
   gap: 8px;
   z-index: 1;
 
@@ -381,10 +381,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  background: #fdf6ec;
-  color: #e6a23c;
+  background: #FFF5EB;
+  color: #F0A030;
   font-size: 13px;
   font-weight: 600;
-  border-top: 1px solid #faecd8;
+  border-top: 1px solid #EDE6DE;
 }
 </style>

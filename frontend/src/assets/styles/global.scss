@@ -70,7 +70,7 @@
 .scrollbar-thin {
   // Firefox 细滚动条
   scrollbar-width: thin;
-  scrollbar-color: #C0C4CC transparent;
+  scrollbar-color: #C8C0B8 transparent;
 
   // WebKit 细滚动条
   &::-webkit-scrollbar {
@@ -84,11 +84,11 @@
   }
 
   &::-webkit-scrollbar-thumb {
-    background-color: #C0C4CC;
+    background-color: #C8C0B8;
     border-radius: 2px;
 
     &:hover {
-      background-color: #909399;
+      background-color: #A09890;
     }
   }
 }

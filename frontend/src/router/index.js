@@ -58,7 +58,13 @@ const routes = [
         path: 'training',
         name: 'Training',
         component: () => import('@/views/TrainingPage.vue'),
-        meta: { title: '模型训练' },
+        meta: { title: '模型训练', requiresMember: true },
+      },
+      {
+        path: 'datasets',
+        name: 'Datasets',
+        component: () => import('@/views/DatasetPage.vue'),
+        meta: { title: '数据集管理', requiresMember: true },
       },
       {
         path: 'history',
@@ -67,16 +73,28 @@ const routes = [
         meta: { title: '历史记录' },
       },
       {
+        path: 'alerts',
+        name: 'AlertHistory',
+        component: () => import('@/views/AlertHistoryPage.vue'),
+        meta: { title: '预警中心', requiresAuth: true },
+      },
+      {
         path: 'dashboard',
         name: 'Dashboard',
         component: () => import('@/views/DashboardPage.vue'),
-        meta: { title: '数据看板' },
+        meta: { title: '数据看板', requiresMember: true },
       },
       {
         path: 'settings',
         name: 'Settings',
         component: () => import('@/views/SettingsPage.vue'),
         meta: { title: '个人设置' },
+      },
+      {
+        path: 'permissions',
+        name: 'Permissions',
+        component: () => import('@/views/PermissionManagementPage.vue'),
+        meta: { title: '权限管理', requiresAdmin: true },
       },
     ],
   },
@@ -130,8 +148,65 @@ router.beforeEach(async (to, from, next) => {
     return
   }
 
-  // 5. 放行
+  // 5. 管理员权限检查：路由 meta 标记 requiresAdmin 时，需要用户拥有管理员角色
+  if (to.meta.requiresAdmin) {
+    // 动态导入 Pinia store，避免循环依赖
+    const { useUserStore } = await import('@/stores/user')
+    const userStore = useUserStore()
+    // 如果 store 中尚未初始化角色信息（如页面刷新后），尝试从 /api/auth/me 获取
+    if (!userStore.isAdmin && userStore.token) {
+      try {
+        // 直接调用 fetchUserInfo 会更新 store 中的 roles 和 isSuperuser
+        const { getUserInfoApi } = await import('@/api/auth')
+        const data = await getUserInfoApi()
+        if (data) {
+          userStore.roles = data.roles || []
+          userStore.isSuperuser = data.is_superuser || false
+        }
+      } catch (e) {
+        console.warn('[Router Guard] 获取用户角色信息失败:', e)
+      }
+    }
+    if (!userStore.isAdmin) {
+      next({ path: '/chat' })
+      return
+    }
+  }
+
+  // 6. 会员权限检查：路由 meta 标记 requiresMember 时，需要管理员或会员角色
+  if (to.meta.requiresMember) {
+    const { useUserStore } = await import('@/stores/user')
+    const userStore = useUserStore()
+    if (!userStore.isAdmin && !userStore.isMember && userStore.token) {
+      try {
+        const { getUserInfoApi } = await import('@/api/auth')
+        const data = await getUserInfoApi()
+        if (data) {
+          userStore.roles = data.roles || []
+          userStore.isSuperuser = data.is_superuser || false
+        }
+      } catch (e) {
+        console.warn('[Router Guard] 获取用户角色信息失败:', e)
+      }
+    }
+    if (!userStore.isAdmin && !userStore.isMember) {
+      next({ path: '/chat' })
+      return
+    }
+  }
+
+  // 7. 放行
   next()
+})
+
+// ==================== 路由错误处理 ====================
+
+// 捕获懒加载组件（() => import(...)）失败的错误
+// 避免组件加载失败导致页面完全空白
+router.onError((error) => {
+  console.error('[Router Error] 路由组件加载失败:', error)
+  // 错误已被捕获，不会导致页面空白
+  // 页面会停留在上一个有效路由或显示导航失败状态
 })
 
 export default router

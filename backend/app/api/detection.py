@@ -29,6 +29,7 @@ from app.api.auth import get_current_user
 from app.config.settings import settings
 from app.core.logger import get_logger
 from app.database.session import get_db
+from app.entity.db_models import DetectionTask
 from app.services.detection_service import detection_service
 from app.services.fire_smoke_detection_service import (
     ConfirmationState,
@@ -37,6 +38,7 @@ from app.services.fire_smoke_detection_service import (
     video_confirmation_registry,
 )
 from app.services.history_service import history_service
+from app.services.video_task_service import video_task_service
 
 logger = get_logger(__name__)
 
@@ -355,12 +357,20 @@ async def detect_batch(
             iou_threshold=iou_threshold,
             image_size=image_size,
         )
+        total_obj = sum((t.fire_object_count or 0) + (t.smoke_object_count or 0) for t in tasks)
+        total_fire = sum(t.fire_object_count or 0 for t in tasks)
+        total_smoke = sum(t.smoke_object_count or 0 for t in tasks)
+        total_inference = sum(t.total_inference_time or 0 for t in tasks)
         return {
             "code": 200,
             "message": "批量检测完成",
+            "total_objects": total_obj,
+            "fire_object_count": total_fire,
+            "smoke_object_count": total_smoke,
+            "inference_time": total_inference,
             "data": {
                 "total": len(tasks),
-                "total_objects": sum((t.fire_object_count or 0) + (t.smoke_object_count or 0) for t in tasks),
+                "total_objects": total_obj,
                 "tasks": [
                     {
                         "task_id": t.id,
@@ -385,7 +395,7 @@ async def detect_video(
     conf_threshold: float = Form(0.25, description="置信度阈值"),
     iou_threshold: float = Form(0.45, description="NMS 阈值"),
     image_size: int = Form(640, description="推理图像尺寸"),
-    frame_skip: int = Form(5, description="跳帧间隔"),
+    frame_skip: int = Form(1, description="跳帧间隔，默认 1 表示逐帧检测"),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -409,9 +419,17 @@ async def detect_video(
             image_size=image_size,
             frame_skip=frame_skip,
         )
+        total_obj = (task.fire_object_count or 0) + (task.smoke_object_count or 0)
         return {
             "code": 200,
             "message": "视频检测完成",
+            "task_id": task.id,
+            "total_objects": total_obj,
+            "fire_object_count": task.fire_object_count or 0,
+            "smoke_object_count": task.smoke_object_count or 0,
+            "inference_time": task.total_inference_time or 0,
+            "video_duration": task.video_duration or 0,
+            "completed_at": task.completed_at,
             "data": {
                 "task_id": task.id,
                 "fire_level": task.fire_level,
@@ -423,6 +441,7 @@ async def detect_video(
     except HTTPException:
         raise  # 直接透传 HTTPException
     except Exception as e:
+        logger.exception("视频检测失败: %s", file.filename)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"视频检测失败: {str(e)}")
 
 
@@ -491,11 +510,20 @@ async def detect_zip(
             iou_threshold=iou_threshold,
             image_size=image_size,
         )
+        total_obj = sum((t.fire_object_count or 0) + (t.smoke_object_count or 0) for t in tasks)
+        total_fire = sum(t.fire_object_count or 0 for t in tasks)
+        total_smoke = sum(t.smoke_object_count or 0 for t in tasks)
+        total_inference = sum(t.total_inference_time or 0 for t in tasks)
         return {
             "code": 200,
             "message": "ZIP 批量检测完成",
+            "total_objects": total_obj,
+            "fire_object_count": total_fire,
+            "smoke_object_count": total_smoke,
+            "inference_time": total_inference,
             "data": {
                 "total": len(tasks),
+                "total_objects": total_obj,
                 "tasks": [
                     {
                         "task_id": t.id,
@@ -594,19 +622,41 @@ def get_fire_alerts(
     }
 
 
+@router.get("/video/status/{task_id}")
+def get_video_status(
+    task_id: int,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询视频检测状态（前端轮询接口），返回进度 + 完成时返回检测结果字段。"""
+    progress_info = video_task_service.get_task_progress(task_id, db)
+    # 补充任务详情（已完成时返回检测结果，供前端 DetectionResultCard 渲染）
+    task = db.query(DetectionTask).filter(DetectionTask.id == task_id).first()
+    if task:
+        progress_info["status"] = task.status or progress_info.get("status", "unknown")
+        if task.status == "completed":
+            total_obj = (task.fire_object_count or 0) + (task.smoke_object_count or 0)
+            progress_info["total_objects"] = total_obj
+            progress_info["fire_object_count"] = task.fire_object_count or 0
+            progress_info["smoke_object_count"] = task.smoke_object_count or 0
+            progress_info["inference_time"] = task.total_inference_time or 0
+            progress_info["total_inference_time"] = task.total_inference_time or 0
+            progress_info["video_duration"] = task.video_duration or 0
+            progress_info["completed_at"] = task.completed_at
+            progress_info["annotated_url"] = task.annotated_url
+            progress_info["fire_level"] = task.fire_level
+    return {"code": 200, "data": progress_info}
+
+
 @router.get("/video/progress/{task_id}")
-def get_video_progress(task_id: int, current_user=Depends(get_current_user)):
-    """查询视频检测进度"""
-    import redis, json
-    from app.config.settings import settings as app_settings
-    r = redis.Redis(host=app_settings.REDIS_HOST, port=app_settings.REDIS_PORT, db=app_settings.REDIS_DB, decode_responses=True)
-    try:
-        data = r.get(f"video:progress:{task_id}")
-        if data:
-            return {"code": 200, "data": json.loads(data)}
-        return {"code": 200, "data": {"progress": -1, "message": "任务未找到或已完成"}}
-    except Exception:
-        return {"code": 200, "data": {"progress": -1, "message": "Redis 不可用"}}
+def get_video_progress(
+    task_id: int,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """查询视频检测进度，Redis 不可用时回查任务表。"""
+    progress_info = video_task_service.get_task_progress(task_id, db)
+    return {"code": 200, "data": progress_info}
 
 
 # ══════════════════════════════════════════════════════════════

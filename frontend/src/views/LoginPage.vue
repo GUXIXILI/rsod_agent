@@ -182,7 +182,7 @@ const handleLogin = async (event) => {
   align-items: center;
   justify-content: center;
   /* Припыленный дымчатый градиент по указанным цветам */
-  background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+  background: linear-gradient(135deg, #4A90D9, #87CEEB);
   color: #ffffff;
   padding: 30px 30px;
   position: relative;
@@ -264,7 +264,7 @@ const handleLogin = async (event) => {
       width: 56px;
       height: 56px;
       margin-bottom: 12px;
-      background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+      background: linear-gradient(135deg, #4A90D9, #87CEEB);
       border-radius: 18px;
 
       .logo-text {
@@ -279,13 +279,13 @@ const handleLogin = async (event) => {
       margin: 0 0 4px;
       font-size: 22px;
       font-weight: 600;
-      color: #333;
+      color: #2C3E50;
     }
 
     .logo-subtitle {
       margin: 0;
       font-size: 14px;
-      color: #666;
+      color: #5A6C7D;
     }
   }
 
@@ -298,7 +298,7 @@ const handleLogin = async (event) => {
     .submit-btn {
       width: 100%;
       height: 44px;
-      background: linear-gradient(135deg, #5B9BD5, #A8D8EA);
+      background: linear-gradient(135deg, #4A90D9, #87CEEB);
       border: none;
       font-size: 18px;
       border-radius: 8px;
@@ -342,7 +342,7 @@ const handleLogin = async (event) => {
     font-size: 16px;
 
     .link-action {
-      color: #5B9BD5;
+      color: #4A90D9;
       text-decoration: none;
 
       &:hover {
@@ -357,11 +357,11 @@ const handleLogin = async (event) => {
     font-size: 16px;
 
     .link-text {
-      color: #666;
+      color: #5A6C7D;
     }
 
     .link-action {
-      color: #5B9BD5;
+      color: #4A90D9;
       text-decoration: none;
       margin-left: 6px;
 
